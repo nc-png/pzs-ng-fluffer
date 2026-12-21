@@ -666,9 +666,26 @@ END:
 #endif
 #if ( sfv_cleanup == TRUE )
 	if (tmpfd != -1) {
+		/* Rewrite <source> in place instead of rename()ing .tmpsfv over
+		 * it: the inode must survive, since the ftpd may still hold an fd
+		 * on it (fluffer stamps the owner xattr through that fd after we
+		 * return) and any xattrs already on it must stay. */
+		int	srcfd;
+		ssize_t	n;
+
+		if ((srcfd = open(source, O_WRONLY | O_TRUNC)) == -1) {
+			d_log("copysfv: open(%s): %s - sfv left uncleaned\n", source, strerror(errno));
+		} else {
+			lseek(tmpfd, 0, SEEK_SET);
+			while ((n = read(tmpfd, fbuf, sizeof(fbuf))) > 0)
+				if (write(srcfd, fbuf, n) != n) {
+					d_log("copysfv: write(%s): %s\n", source, strerror(errno));
+					break;
+				}
+			close(srcfd);
+		}
 		close(tmpfd);
-		unlink(source);
-		rename(".tmpsfv", source);
+		unlink(".tmpsfv");
 	}
 #endif
 
