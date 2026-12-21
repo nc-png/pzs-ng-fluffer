@@ -60,8 +60,11 @@ vd_log(const char *fmt, va_list ap)
 #if !defined(debug_logfile) && ( debug_altlog == TRUE )
 	if (getcwd(debugpath, PATH_MAX) == NULL)
 		debugpath[0] = '\0';
-	safe_snprintf(debugname, PATH_MAX, "%s/%s/debug",
-	         storage, debugpath);
+	/* plain snprintf: safe_snprintf reports truncation via d_log, which
+	 * would recurse back here until the stack overflows */
+	if ((size_t)snprintf(debugname, PATH_MAX, "%s/%s/debug",
+	         storage, debugpath) >= PATH_MAX)
+		return;
 #endif
 
 	if ((file = fopen(debugname, "a+"))) {
