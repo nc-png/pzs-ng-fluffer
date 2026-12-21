@@ -37,4 +37,15 @@ echo "other" > "$d/other.sfv"
 run_zs other.sfv "$d" 0 >"$WORK/o4" 2>&1; rc=$?
 ok "[ $rc -ne 0 ]" "a second .sfv is refused"
 
+# the in-place sfv cleanup must never write through a symlink or a hardlink
+d3=$(mkrel test Link.Release-GRP)
+printf '; comment\r\nlink.r00 DEADBEEF\r\n' > "$WORK/victim"; cp "$WORK/victim" "$WORK/victim.orig"
+ln -s "$WORK/victim" "$d3/release.sfv"
+run_zs release.sfv "$d3" 0 >/dev/null 2>&1
+ok "cmp -s '$WORK/victim' '$WORK/victim.orig' && [ -L '$d3/release.sfv' ]" "symlinked .sfv: target not rewritten"
+d4=$(mkrel test Hard.Release-GRP)
+ln "$WORK/victim" "$d4/release.sfv"
+run_zs release.sfv "$d4" 0 >/dev/null 2>&1
+ok "cmp -s '$WORK/victim' '$WORK/victim.orig'" "hardlinked .sfv: shared inode not rewritten"
+
 summary
