@@ -64,4 +64,11 @@ cp "$stage/f1.r01" "$d/"; upload "$d" f1.r01 >/dev/null 2>&1
 rm "$d/release.sfv"
 noasan "postdel handles a DELE with a .. path" sh -c "cd '$SITE/test' && '$PD' 'DELE ../test/Path.dotdot-GRP/release.sfv' u1 g1"
 ok "ls '$d' | grep -q 'COMPLETE'" "postdel left the release of a .. path alone"
+# a DELE the ftpd refused leaves the file there: postdel must not remove it, and must
+# not follow an absolute path out of the site
+d=$(mkrel test Path.kept-GRP); echo keep > "$d/kept.r00"; mkdir -p "$WORK/outside"; echo keep > "$WORK/outside/victim"
+noasan "postdel handles a DELE of a file that is still there" sh -c "cd '$d' && '$PD' 'DELE kept.r00' u1 g1"
+ok "[ -e '$d/kept.r00' ]" "postdel left a file the ftpd did not delete"
+noasan "postdel handles a DELE with a path outside the site" sh -c "cd '$d' && '$PD' 'DELE $WORK/outside/victim' u1 g1"
+ok "[ -e '$WORK/outside/victim' ]" "postdel did not touch a file outside the site"
 summary

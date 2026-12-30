@@ -80,7 +80,7 @@ main(int argc, char **argv)
 	 * ("DELE Rel/file.sfv", "DELE /section/Rel/file.sfv"); the ftpd runs
 	 * us in the client's cwd, so go to the file's dir.  An absolute path
 	 * is the client's view (below sitepath_dir); a chroot path is tried
-	 * second.  If the dir can't be entered, do nothing rather than work
+	 * second, if it is below sitepath_dir too.  If the dir can't be entered, do nothing rather than work
 	 * on the wrong one; the same for a ".." component, which the ftpd may
 	 * resolve differently than chdir() does across a symlink. */
 	if ((temp_p = strrchr(fname, '/')) != NULL) {
@@ -93,10 +93,13 @@ main(int argc, char **argv)
 		/* ddir ends in '/', so these two cover every ".." component */
 		if (strstr(ddir, "/../") || !strncmp(ddir, "../", 3))
 			return 0;
-		if (*ddir != '/'
-		    || snprintf(sdir, sizeof(sdir), "%s%s", sitepath_dir, ddir) >= (int)sizeof(sdir)
-		    || chdir(sdir) == -1) {
+		if (*ddir != '/') {
 			if (chdir(ddir) == -1)
+				return 0;
+		} else if (snprintf(sdir, sizeof(sdir), "%s%s", sitepath_dir, ddir) >= (int)sizeof(sdir)
+		    || chdir(sdir) == -1) {
+			/* never leave the site: a chroot path has to be below it */
+			if (strncmp(ddir, sitepath_dir, sizeof(sitepath_dir) - 1) || chdir(ddir) == -1)
 				return 0;
 		}
 		fname = temp_p + 1;
@@ -166,11 +169,8 @@ main(int argc, char **argv)
 	}
 
 	if (fileexists(fname)) {
+		/* the ftpd did not delete it (refused, or uploaded again): not ours to remove */
 		d_log("postdel: File (%s) still exists\n", fname);
-#if (remove_dot_debug_on_delete == TRUE)
-		if (strcmp(fname, "debug"))
-			unlink(fname);
-#endif
 		closedir(dir);
 		closedir(parent);
 		return 0;
