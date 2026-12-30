@@ -39,4 +39,29 @@ rm -rf "$d"
 ok "[ -d '$STORAGE$d' ]" "race data exists before RMD"
 noasan "datacleaner handles an RMD" sh -c "cd '$SITE/test' && '$DC' 'RMD Helper.Release-GRP'"
 ok "[ ! -d '$STORAGE$d' ]" "datacleaner removed the race data of the removed dir"
+
+# DELE with a path, sent from outside the release dir (recursive deletes do this).  The
+# bars belong to the daemon, so postdel is the only thing that can take them away.
+# An absolute path is the client's view: below sitepath_dir.
+for form in relative absolute; do
+	d=$(mkrel test Path.$form-GRP)
+	printf 'f1.r01 %s\r\n' "$(crc32hex "$stage/f1.r01")" > "$d/release.sfv"
+	run_zs release.sfv "$d" 0 >/dev/null 2>&1
+	cp "$stage/f1.r01" "$d/"; upload "$d" f1.r01 >/dev/null 2>&1
+	ok "ls '$d' | grep -q 'COMPLETE'" "release complete before the DELE ($form path)"
+	rm "$d/release.sfv"
+	arg="Path.$form-GRP/release.sfv"; [ $form = absolute ] && arg="/test/$arg"
+	noasan "postdel handles a DELE with a $form path" sh -c "cd '$SITE/test' && '$PD' 'DELE $arg' u1 g1"
+	ok "! ls '$d' | grep -q 'COMPLETE'" "postdel removed the complete bar ($form path)"
+	ok "[ ! -e '$STORAGE$d/sfvdata' ]" "postdel dropped the sfv data ($form path)"
+done
+
+# a ".." component is not followed: the ftpd and chdir() can disagree across a symlink
+d=$(mkrel test Path.dotdot-GRP)
+printf 'f1.r01 %s\r\n' "$(crc32hex "$stage/f1.r01")" > "$d/release.sfv"
+run_zs release.sfv "$d" 0 >/dev/null 2>&1
+cp "$stage/f1.r01" "$d/"; upload "$d" f1.r01 >/dev/null 2>&1
+rm "$d/release.sfv"
+noasan "postdel handles a DELE with a .. path" sh -c "cd '$SITE/test' && '$PD' 'DELE ../test/Path.dotdot-GRP/release.sfv' u1 g1"
+ok "ls '$d' | grep -q 'COMPLETE'" "postdel left the release of a .. path alone"
 summary
