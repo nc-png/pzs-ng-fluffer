@@ -62,6 +62,14 @@ else
 	ok "grep -qE '\{0\.19[0-9]s\}' '$WORK/_time'" "without a birth time the duration comes from size and speed"
 fi
 
+# a birth time far from what size and speed say is not used (a resumed upload keeps the
+# birth time of its first attempt): born 1.6s before the last write, 0.195s by speed
+d=$(mkrel test Resume.Release-GRP)
+head -c 200000 /dev/urandom > "$d/t.r00"; sleep 1.6; printf x >> "$d/t.r00"
+printf 't.r00 %s\r\n' "$(crc32hex "$d/t.r00")" > "$d/time.sfv"
+run_zs time.sfv "$d" 0 >/dev/null 2>&1; upload "$d" t.r00 >/dev/null 2>&1
+ok "grep 'Resume.Release-GRP' '$LOGF' | grep COMPLETE | grep -qE '\{0\.19[0-9]s\}'" "an implausible birth time falls back to size and speed"
+
 # >= 4 GiB file: duration must use the full 64-bit size, not (unsigned int)size
 d3=$(mkrel test Large.File-GRP)
 truncate -s 5368709120 "$d3/big.r00"
