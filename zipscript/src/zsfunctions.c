@@ -60,10 +60,10 @@ vd_log(const char *fmt, va_list ap)
 #if !defined(debug_logfile) && ( debug_altlog == TRUE )
 	if (getcwd(debugpath, PATH_MAX) == NULL)
 		debugpath[0] = '\0';
-	/* plain snprintf: safe_snprintf reports truncation via d_log, which
-	 * would recurse back here until the stack overflows */
-	if ((size_t)snprintf(debugname, PATH_MAX, "%s/%s/debug",
-	         storage, debugpath) >= PATH_MAX)
+	/* Never call safe_snprintf() here: on truncation it calls d_log(),
+	 * recursing back into vd_log() until the stack overflows. */
+	if ((size_t)snprintf(debugname, sizeof(debugname), "%s/%s/debug",
+	         storage, debugpath) >= sizeof(debugname))
 		return;
 #endif
 
@@ -218,6 +218,7 @@ findfileextsub(const char *dir, char *filetypes, char *subdirs)
 	DIR *d, *subd;
 	char cwd[1024], *ext;
 	static struct dirent *dp, *dp2;
+	static char found[NAME_MAX + 1];	/* dp2 is gone after closedir() */
 
         errno = 0;
 
@@ -248,9 +249,10 @@ findfileextsub(const char *dir, char *filetypes, char *subdirs)
 									ext = dp2->d_name + NAMLEN(dp2) - 1;
 								++ext;
 								if (strcomp(filetypes, ext)) {
+									strlcpy(found, dp2->d_name, sizeof(found));
 									closedir(subd);
 									closedir(d);
-									return dp2->d_name;
+									return found;
 								}
 							}
 						}
@@ -977,10 +979,8 @@ subcomp(char *directory, char *basepath)
 	if ( k < 2 )
 		return 0;
 
-	if (basepath)
+	if (basepath)	/* optional: NULL only asks whether we are in a subdir */
 		bzero(basepath, k + 1);
-	else
-		return 0;
 
 	tpos = strrchr(directory, '/');
 	if (tpos)
@@ -1011,10 +1011,12 @@ subcomp(char *directory, char *basepath)
 			break;
 		if ((sublen <= dirlen) && (dirlen <= seeklen) && !strncasecmp(bstring, startpos, sublen)) {
 			d_log("subcomp: we are in a subdir.\n");
-			if (tpos)
-				strncpy(basepath, directory, tpos - directory);
-			else
-				strncpy(basepath, directory, k + 1);
+			if (basepath) {
+				if (tpos)
+					strncpy(basepath, directory, tpos - directory);
+				else
+					strncpy(basepath, directory, k + 1);
+			}
 			return 1;
 		}
 		startpos = endpos + 1;
@@ -1022,7 +1024,8 @@ subcomp(char *directory, char *basepath)
 			break;
 	} while (1);
 	d_log("subcomp: not in subdir.\n");
-	strncpy(basepath, directory, k + 1);
+	if (basepath)
+		strncpy(basepath, directory, k + 1);
 	return 0;
 }
 
@@ -1261,6 +1264,19 @@ execute_argv(char *const argv[])
 		}
 	}
 	return status;
+}
+
+int
+unzip_status_ok(int status, int allow_err2)
+{
+	int	code;
+
+	if (status == -1 || !WIFEXITED(status))
+		return 0;
+	code = WEXITSTATUS(status);
+	if (code == 0)
+		return 1;
+	return (allow_err2 == TRUE && code <= 2);
 }
 
 /* Execute a configured hook script with a single untrusted argument */

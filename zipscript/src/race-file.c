@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <fnmatch.h>
 
 #include "race-file.h"
@@ -88,7 +89,7 @@ readsfv(const char *path, struct VARS *raceI, int getfcount)
 		return 0;
 	}
 
-	if (!update_lock(raceI, 1, 0)) {
+	if (update_lock(raceI, 1, 0) <= 0) {
 		d_log("readsfv: Lock is suggested removed. Will comply and exit\n");
 		fclose(sfvfile);
 		remove_lock(raceI);
@@ -235,7 +236,7 @@ read_write_leader(const char *path, struct VARS *raceI, struct USERINFO *userI)
 		return;
 	}
 
-	if (!update_lock(raceI, 1, 0)) {
+	if (update_lock(raceI, 1, 0) <= 0) {
 		d_log("read_write_leader: Lock is suggested removed. Will comply and exit\n");
 		close(fd);
 		remove_lock(raceI);
@@ -301,7 +302,7 @@ testfiles(struct LOCATIONS *locations, struct VARS *raceI, int rstatus)
 	count = 0;
 	rd.status = F_NOTCHECKED;
 	while ((fread(&rd, sizeof(RACEDATA), 1, racefile))) {
-		if (!update_lock(raceI, 1, 0)) {
+		if (update_lock(raceI, 1, 0) <= 0) {
 			d_log("testfiles: Lock is suggested removed. Will comply and exit\n");
 			fclose(racefile);
 			remove_lock(raceI);
@@ -460,7 +461,7 @@ copysfv(const char *source, const char *target, struct VARS *raceI)
 
 	dir = opendir(".");
 
-	if (!update_lock(raceI, 1, 0)) {
+	if (update_lock(raceI, 1, 0) <= 0) {
 		d_log("copysfv: Lock is suggested removed. Will comply and exit\n");
 		fclose(insfv);
 		if (dir)
@@ -702,7 +703,7 @@ END:
 		closedir(dir);
 	close(outfd);
 	fclose(insfv);
-	if (!update_lock(raceI, 1, type)) {
+	if (update_lock(raceI, 1, type) <= 0) {
 		d_log("copysfv: Lock is suggested removed. Will comply and exit\n");
 		remove_lock(raceI);
 		exit(EXIT_FAILURE);
@@ -735,7 +736,7 @@ create_indexfile(const char *racefile, struct VARS *raceI, char *f)
 		exit(EXIT_FAILURE);
 	}
 
-	if (!update_lock(raceI, 1, 0)) {
+	if (update_lock(raceI, 1, 0) <= 0) {
 		d_log("create_indexfile: Lock is suggested removed. Will comply and exit\n");
 		close(fd);
 		remove_lock(raceI);
@@ -826,7 +827,7 @@ readrace(const char *path, struct VARS *raceI, struct USERINFO **userI, struct G
 
 	if ((fd = open(path, O_RDONLY)) != -1) {
 
-		if (!update_lock(raceI, 1, 0)) {
+		if (update_lock(raceI, 1, 0) <= 0) {
 			d_log("readrace: Lock is suggested removed. Will comply and exit\n");
 			close(fd);
 			remove_lock(raceI);
@@ -881,7 +882,7 @@ writerace(const char *path, struct VARS *raceI, unsigned int crc, unsigned char 
 		}
 	}
 
-	if (!update_lock(raceI, 1, 0)) {
+	if (update_lock(raceI, 1, 0) <= 0) {
 		d_log("writerace: Lock is suggested removed. Will comply and exit\n");
 		close(fd);
 		remove_lock(raceI);
@@ -1023,40 +1024,59 @@ verify_racedata(const char *path, struct VARS *raceI)
 	return 1;
 }
 
-bool 
-create_lock_link(struct VARS *raceI) {
-	int cnt;
-	char lockfile[PATH_MAX + 1];
-	struct stat lock_stat;
+static int
+lock_headdata(int fd)
+{
+	struct flock fl;
 
-	safe_snprintf(lockfile, sizeof(lockfile), "%s.lock", raceI->headpath);
-	if (!stat(lockfile, &lock_stat) && (time(NULL) - lock_stat.st_ctime >= max_seconds_wait_for_lock * 5)) {
-		unlink(lockfile);
+	memset(&fl, 0, sizeof(fl));
+	fl.l_type = F_WRLCK;
+	fl.l_whence = SEEK_SET;
+	fl.l_start = 0;
+	fl.l_len = 0;
+	while (fcntl(fd, F_SETLKW, &fl) == -1) {
+		if (errno != EINTR)
+			return -1;
 	}
-
-	cnt = 0;
-
-	while (cnt < 10 && link(raceI->headpath, lockfile)) {
-		cnt++;
-		d_log("create_lock: link failed (%d/10) - sleeping .1 seconds: %s\n", cnt, strerror(errno));
-		usleep(100000);
-	}
-
-	if (cnt == 10 && stat(lockfile, &lock_stat)) {
-		d_log("create_lock: link failed: %s\n", strerror(errno));
-		return false;
-	}
-
-	d_log_ext("create_lock", "link ok.\n");
-	return true;
+	return 0;
 }
 
-void
-remove_lock_link(struct VARS *raceI) {
-	char lockfile[PATH_MAX + 1];
-	safe_snprintf(lockfile, sizeof(lockfile), "%s.lock", raceI->headpath);
-	unlink(lockfile);
+#if (lock_optimize > 0)
+static unsigned long long lock_last_check_ms = 0;
+static pid_t lock_last_pid = 0;
+static char lock_last_path[PATH_MAX];
+static unsigned int lock_last_data_type = 0;
+static unsigned int lock_last_data_completed = 0;
+
+static unsigned long long
+monotonic_ms(void)
+{
+#ifdef CLOCK_MONOTONIC
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)(ts.tv_nsec / 1000000L);
+#endif
+	{
+		struct timeval tv;
+
+		gettimeofday(&tv, NULL);
+		return (unsigned long long)tv.tv_sec * 1000ULL + (unsigned long long)(tv.tv_usec / 1000L);
+	}
 }
+
+static void
+reset_lock_throttle(void)
+{
+	lock_last_check_ms = 0;
+	lock_last_pid = 0;
+	lock_last_path[0] = '\0';
+	lock_last_data_type = 0;
+	lock_last_data_completed = 0;
+}
+#else
+#define reset_lock_throttle() ((void)0)
+#endif
 
 
 /**
@@ -1066,12 +1086,12 @@ remove_lock_link(struct VARS *raceI) {
  * @progtype: a code for what program calls the lock is found in constants.h
  * @force_lock: used to suggest/force a lock on the file
  *              0 = default, no special treatment
- *		        1 = suggest a lock
+ *              1 = suggest a lock
  *              2 = force a lock
- *              3 = to put in queue
+ *              3 = acquire or report active holder (legacy queue argument ignored)
  * 
  *
- * Return: progtype for active lock being queued, 1 for version mismatch, 0 for success, -1 for failure
+ * Return: progtype for active lock, 1 for version mismatch, 0 for success, -1 for failure
  */
 int
 create_lock(struct VARS *raceI, const char *path, unsigned int progtype, unsigned int force_lock, unsigned int queue)
@@ -1081,6 +1101,9 @@ create_lock(struct VARS *raceI, const char *path, unsigned int progtype, unsigne
 	struct stat	head_stat;
 	unsigned int current_pid = (unsigned int)getpid();
 
+	(void)queue;
+	reset_lock_throttle();
+
 	/* this should really be moved out of the proc - we'll worry about it later */
 	safe_snprintf(raceI->headpath, PATH_MAX, "%s/%s/headdata", storage, path);
 
@@ -1089,137 +1112,98 @@ create_lock(struct VARS *raceI, const char *path, unsigned int progtype, unsigne
 		exit(EXIT_FAILURE);
 	}
 
-	if (!create_lock_link(raceI)) {
+	if (lock_headdata(fd) == -1) {
+		d_log_ext("create_lock", "fcntl lock failed: %s\n", strerror(errno));
 		close(fd);
 		return -1;
 	}
 
-	fstat(fd, &head_stat);
+	memset(&hd, 0, sizeof(hd));
+	if (fstat(fd, &head_stat) == -1) {
+		d_log_ext("create_lock", "fstat() failed: %s\n", strerror(errno));
+		close(fd);
+		return -1;
+	}
 
-	if (!head_stat.st_size) {
+	if (head_stat.st_size < (off_t)sizeof(HEADDATA)) {
 		d_log_ext("create_lock", "no previous head file found, initializing new head file.\n");
 		hd.data_version = sfv_version;
 		raceI->data_type = hd.data_type = 0;
-		raceI->data_in_use = hd.data_in_use = progtype;
+		hd.data_in_use = progtype;
 		raceI->data_incrementor = hd.data_incrementor = 1;
 		raceI->data_queue = hd.data_queue = 0;
 		hd.data_qcurrent = 0;
 		raceI->misc.data_completed = hd.data_completed = 0;
 		hd.data_pid = current_pid;
+		lseek(fd, 0L, SEEK_SET);
 		if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
 			d_log_ext("create_lock", "write failed: %s\n", strerror(errno));
+			raceI->data_in_use = 0;
+			close(fd);
+			return -1;
 		}
+		raceI->data_in_use = progtype;
 		d_log_ext("create_lock", "lock set successfully.\n");
 
 		close(fd);
 		return 0;
 	}
 
-	if (read(fd, &hd, sizeof(HEADDATA)) == -1) {
+	if (read(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
 		d_log_ext("create_lock", "read() failed: %s\n", strerror(errno));
 		close(fd);
-		remove_lock_link(raceI);
 		return -1;
 	}
 
 	if (hd.data_version != sfv_version) {
 		d_log_ext("create_lock", "version of datafile mismatch. Stopping and suggesting a cleanup.\n");
 		close(fd);
-		remove_lock_link(raceI);
 		return 1;
 	}
 	
-	raceI->misc.release_type = hd.data_type;
+	raceI->data_type = raceI->misc.release_type = hd.data_type;
 	raceI->misc.data_completed = hd.data_completed;
 
-	if (!hd.data_pid || !is_process_running(hd.data_pid)) {
+	if (hd.data_in_use && (!hd.data_pid || !is_process_running(hd.data_pid))) {
 		if (hd.data_pid) {
 			d_log_ext("create_lock", "re-using head file, previously set pid %d is not running anymore, unlocking.\n", hd.data_pid);
 		} else {
 			d_log_ext("create_lock", "re-using head file.\n");
 		}
-		raceI->data_in_use = hd.data_in_use = progtype;
-		raceI->data_incrementor = hd.data_incrementor = 1;
-		raceI->data_queue = hd.data_queue = 0;
-		hd.data_qcurrent = 0;
-		hd.data_pid = (unsigned int)getpid();
-
-		lseek(fd, 0L, SEEK_SET);
-		if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
-			d_log_ext("create_lock", "write failed: %s\n", strerror(errno));
-		}
-		d_log_ext("create_lock", "lock set successfully.\n");
-
-		close(fd);
-		return 0;
+		hd.data_in_use = 0;
+		hd.data_pid = 0;
 	}
 
 	if (force_lock == 2) {
 		d_log_ext("create_lock", "unlock forced.\n");
-		raceI->data_queue = hd.data_queue = 0;
-		hd.data_qcurrent = 0;
 	} else if (hd.data_in_use) {
 		d_log_ext("create_lock", "lock is currently active by %d.\n", hd.data_pid);
-		if (force_lock == 3) {				/* we got a request to queue a lock if active */
-			hd.data_queue++;			/* we increment the number in the queue */
-			raceI->data_queue = hd.data_queue;	/* we give the current queue number to the calling process */
-
-			lseek(fd, 0L, SEEK_SET);
-			if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
-				d_log_ext("create_lock", "write failed: %s\n", strerror(errno));
-			}
-			d_log_ext("create_lock", "lock active - putting you in queue. (%d/%d)\n", hd.data_qcurrent, hd.data_queue);
-		}
-
-		remove_lock_link(raceI);
+		raceI->data_incrementor = hd.data_incrementor;
+		raceI->data_queue = 0;
+		raceI->data_in_use = 0;
 		close(fd);
 		return hd.data_in_use;
-	} else {
-		d_log_ext("create_lock", "lock is currently inactive.\n");
-		// force_lock == 3 only when queue is 0, so we can queue newly
-		if (force_lock == 3 && hd.data_queue > hd.data_qcurrent) {
-			/* 
-			We got a request to queue a lock, and there seems to be others in queue since data_queue != data_qcurrent.
-			We will not allow the process to lock, but wait for the queued process to do so.
-			*/
-			d_log_ext("create_lock", "requested to queue but earlier queued requests exist, not locking!\n");
-			hd.data_queue++;
-			raceI->data_queue = hd.data_queue;
-			raceI->data_incrementor = hd.data_incrementor;
-			lseek(fd, 0L, SEEK_SET);
-			if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
-				d_log_ext("create_lock", "write failed: %s\n", strerror(errno));
-			}
-			d_log_ext("create_lock", "putting you in queue. (%d/%d)\n", hd.data_qcurrent, hd.data_queue);
-
-			remove_lock_link(raceI);
-			close(fd);
-			return -1;				
-		} else if (force_lock == 0 && hd.data_queue && (queue > hd.data_qcurrent)) {
-									/* seems there is a queue, and the calling process' place in */
-									/* the queue is still less than current. */
-			raceI->data_incrementor = hd.data_incrementor;	/* feed back the current incrementor */
-
-			remove_lock_link(raceI);			
-			close(fd);
-			return -1;				
-		}
 	}
 
 	if (force_lock == 1) {				/* lock suggested - reseting the incrementor to 0 */
 		d_log_ext("create_lock", "unlock suggested.\n");
 		hd.data_incrementor = 0;
-	} else {							/* either no lock and queue, or unlock is forced. */
+	} else {					/* lock is free or unlock is forced. */
 		hd.data_incrementor = 1;
 		hd.data_in_use = progtype;
 	}
-	
+
 	raceI->data_incrementor = hd.data_incrementor;
-	hd.data_pid = (unsigned int)getpid();
+	raceI->data_queue = hd.data_queue = 0;
+	hd.data_qcurrent = 0;
+	hd.data_pid = current_pid;
 
 	lseek(fd, 0L, SEEK_SET);
 	if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
 		d_log_ext("create_lock", "write failed: %s\n", strerror(errno));
+		raceI->data_in_use = 0;
+		close(fd);
+		return -1;
 	}
 	raceI->data_in_use = progtype;
 
@@ -1236,50 +1220,55 @@ remove_lock(struct VARS *raceI)
 	int			fd;
 	HEADDATA	hd;
 
+	if (!raceI->headpath[0] || !raceI->data_in_use) {
+		d_log_ext("remove_lock", "lock not removed - no lock was set\n");
+		return;
+	}
+	reset_lock_throttle();
+
 	if ((fd = open(raceI->headpath, O_RDWR, 0666)) == -1) {
 		d_log_ext("remove_lock", "open(%s): %s\n", raceI->headpath, strerror(errno));
-		exit(EXIT_FAILURE);
+		raceI->data_in_use = 0;
+		return;
 	}
 
-	if (!raceI->data_in_use) {
-		d_log_ext("remove_lock", "lock not removed - no lock was set\n");
-		hd.data_queue = 0;
-		hd.data_qcurrent = 0;
+	if (lock_headdata(fd) == -1) {
+		d_log_ext("remove_lock", "fcntl lock failed: %s\n", strerror(errno));
+		close(fd);
+		raceI->data_in_use = 0;
+		return;
 	}
 
-	if (read(fd, &hd, sizeof(HEADDATA)) == -1) {
+	memset(&hd, 0, sizeof(hd));
+	if (read(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
 		d_log_ext("remove_lock", "read() failed: %s\n", strerror(errno));
-		hd.data_queue = 0;
-		hd.data_qcurrent = 0;
+		close(fd);
+		raceI->data_in_use = 0;
+		return;
+	}
+
+	if (!hd.data_in_use || hd.data_pid != (unsigned int)getpid()) {
+		d_log_ext("remove_lock", "not removing lock (in_use=%u, owner pid=%u)\n", hd.data_in_use, hd.data_pid);
+		close(fd);
+		raceI->data_in_use = 0;
+		return;
 	}
 
 	hd.data_in_use = 0;
 	hd.data_pid = 0;
 	hd.data_completed = raceI->misc.data_completed;
 	hd.data_incrementor = 0;
-
-	/* if queue, increase the number in current so the next */
-	/* process can start. */
-	if (hd.data_queue) {
-		++hd.data_qcurrent;
-	}
-
-	/* If the next in line is bigger than the queue itself, */
-	/* it should be fair to assume there is no one else in queue */
-	/* and reset the queue. Normally, this should not happen. */
-	if (hd.data_queue < hd.data_qcurrent) {	
-		hd.data_queue = 0;
-		hd.data_qcurrent = 0;
-	}
+	hd.data_queue = 0;
+	hd.data_qcurrent = 0;
 
 	lseek(fd, 0L, SEEK_SET);
 	if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
 		d_log_ext("remove_lock", "write failed: %s\n", strerror(errno));
 	}
 	close(fd);
+	raceI->data_in_use = 0;
 
-	remove_lock_link(raceI);
-	d_log_ext("remove_lock", "queue %d/%d\n", hd.data_qcurrent, hd.data_queue);
+	d_log_ext("remove_lock", "lock removed.\n");
 }
 
 /* update a lock. This should be used after each file checked.
@@ -1288,7 +1277,7 @@ remove_lock(struct VARS *raceI)
  *   if counter == 0 a suggested lock-removal will be written. if >0 it's used as normal.
  *   if datatype != 0, this datatype will be written.
  *
- *  return: 0 - lock remove suggested
+ *  return: >0 ok, 0 lock remove suggested, -1 lock owned by another process
  */
 
 int
@@ -1300,13 +1289,27 @@ update_lock(struct VARS *raceI, unsigned int counter, unsigned int datatype)
 
 	if (!raceI->headpath[0]) {
 		d_log_ext("update_lock", "variable 'headpath' empty - assuming no lock is set\n");
-		return -1;
+		return 1;
 	}
 
-	if (!raceI->data_in_use) {
+	if (!raceI->data_in_use && counter) {
 		d_log_ext("update_lock", "not updating lock - no lock set\n");
 		return 1;
 	}
+
+#if (lock_optimize > 0)
+	if (counter && !datatype && raceI->data_incrementor > 1 &&
+	    lock_last_check_ms != 0 && lock_last_pid == getpid() &&
+	    !strcmp(lock_last_path, raceI->headpath)) {
+		unsigned long long now_ms = monotonic_ms();
+
+		if (now_ms >= lock_last_check_ms && now_ms - lock_last_check_ms < 100ULL) {
+			raceI->data_type = raceI->misc.release_type = lock_last_data_type;
+			raceI->misc.data_completed = lock_last_data_completed;
+			return (int)raceI->data_incrementor;
+		}
+	}
+#endif
 
 	if ((fd = open(raceI->headpath, O_RDWR, 0666)) == -1) {
 		d_log_ext("update_lock", "open(%s): %s\n", raceI->headpath, strerror(errno));
@@ -1314,16 +1317,22 @@ update_lock(struct VARS *raceI, unsigned int counter, unsigned int datatype)
 		exit(EXIT_FAILURE);
 	}
 
-	if (read(fd, &hd, sizeof(HEADDATA)) == -1) {
+	if (lock_headdata(fd) == -1) {
+		d_log_ext("update_lock", "fcntl lock failed: %s\n", strerror(errno));
+		close(fd);
+		reset_lock_throttle();
+		return -1;
+	}
+
+	if (read(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
 		d_log_ext("update_lock", "read() failed: %s\n", strerror(errno));
-		// if no data can be read, no proper header exists, exit
 		close(fd);
 		remove_lock(raceI);
 		return 1;
 	}
 
 	if (hd.data_version != sfv_version) {
-		d_log_ext("create_lock", "version of datafile mismatch. Stopping and suggesting a cleanup.\n");
+		d_log_ext("update_lock", "version of datafile mismatch. Stopping and suggesting a cleanup.\n");
 		close(fd);
 		remove_lock(raceI);
 		return 1;
@@ -1336,20 +1345,20 @@ update_lock(struct VARS *raceI, unsigned int counter, unsigned int datatype)
 		exit(EXIT_FAILURE);
 	}
 
-	raceI->misc.release_type = hd.data_type;
+	raceI->data_type = raceI->misc.release_type = hd.data_type;
 	raceI->misc.data_completed = hd.data_completed;
 
 	unsigned int current_pid = (unsigned int) getpid();
 	if (hd.data_pid != current_pid && counter) {
 		d_log_ext("update_lock", "Oops! Race condition - another process has the lock. pid: %d != %d\n", hd.data_pid, current_pid);
-		hd.data_incrementor++;
-		hd.data_queue = raceI->data_queue - 1;
-		lseek(fd, 0L, SEEK_SET);
-		if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
-			d_log_ext("update_lock", "write failed: %s\n", strerror(errno));
-		}
 		close(fd);
+		reset_lock_throttle();
 		return -1;
+	}
+
+	if (!counter && !hd.data_in_use) {
+		close(fd);
+		return 0;
 	}
 
 	if (!hd.data_incrementor) {
@@ -1362,20 +1371,39 @@ update_lock(struct VARS *raceI, unsigned int counter, unsigned int datatype)
 
 	if (datatype && counter) {
 		hd.data_type = datatype;
+		raceI->data_type = raceI->misc.release_type = hd.data_type;
 	}
 
-	fstat(fd, &head_stat);
-	if ((hd.data_incrementor && !lock_optimize) || datatype || !hd.data_incrementor || (time(NULL) - head_stat.st_ctime >= lock_optimize && hd.data_incrementor > 1)) {
-		lseek(fd, 0L, SEEK_SET);
-		if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
-			d_log_ext("update_lock", "write failed: %s\n", strerror(errno));
+	{
+		int do_write = (hd.data_incrementor && !lock_optimize) || datatype || !hd.data_incrementor;
+
+		if (!do_write && hd.data_incrementor > 1 && fstat(fd, &head_stat) == 0 &&
+		    time(NULL) - head_stat.st_ctime >= lock_optimize) {
+			do_write = 1;
 		}
-		d_log_ext("update_lock", "updating lock (incrementor=%d)\n", raceI->data_incrementor);
+		if (do_write) {
+			lseek(fd, 0L, SEEK_SET);
+			if (write(fd, &hd, sizeof(HEADDATA)) != sizeof(HEADDATA)) {
+				d_log_ext("update_lock", "write failed: %s\n", strerror(errno));
+			}
+			d_log_ext("update_lock", "updating lock (incrementor=%d)\n", raceI->data_incrementor);
+		}
 	}
 	close(fd);
 	if (counter) {
 		raceI->data_incrementor = hd.data_incrementor;
 		raceI->data_in_use = hd.data_in_use;
+#if (lock_optimize > 0)
+		if (hd.data_incrementor > 1) {
+			lock_last_check_ms = monotonic_ms();
+			lock_last_pid = (pid_t)current_pid;
+			strlcpy(lock_last_path, raceI->headpath, sizeof(lock_last_path));
+			lock_last_data_type = hd.data_type;
+			lock_last_data_completed = hd.data_completed;
+		} else {
+			reset_lock_throttle();
+		}
+#endif
 	}
 	return hd.data_incrementor;
 }
@@ -1405,97 +1433,262 @@ match_file(char *rname, char *f)
 	return n;
 }
 
-/*
- * check_rarfile - check for password protected rarfiles
- * psxc r2126 (v1)
- */
+static int
+read_exact(int fd, uint8_t *buf, size_t len)
+{
+	size_t off = 0;
 
+	while (off < len) {
+		ssize_t n = read(fd, buf + off, len - off);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (n == 0)
+			return 0;
+		off += (size_t)n;
+	}
+	return 1;
+}
+
+static uint16_t
+read_le16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t
+read_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int
+read_vint_fd(int fd, uint64_t *out, size_t *consumed)
+{
+	uint64_t val = 0;
+	unsigned int shift = 0;
+	size_t count = 0;
+
+	while (count < 10) {
+		uint8_t b = 0;
+
+		if (read_exact(fd, &b, 1) != 1)
+			return 0;
+		count++;
+		if (count == 10 && (b & 0xFE))
+			return 0;
+		val |= (uint64_t)(b & 0x7F) << shift;
+		if (!(b & 0x80)) {
+			*out = val;
+			if (consumed)
+				*consumed = count;
+			return 1;
+		}
+		shift += 7;
+	}
+	return 0;
+}
+
+static int
+check_rar4(int fd, uint64_t fsize)
+{
+	uint64_t off = 7;
+	int blocks;
+
+	for (blocks = 0; blocks < 1024 && off + 7 <= fsize; blocks++) {
+		uint8_t hdr[7];
+		uint8_t head_type;
+		uint16_t head_flags, head_size;
+		uint64_t add_size = 0;
+
+		if (lseek(fd, (off_t)off, SEEK_SET) == (off_t)-1)
+			return 0;
+		if (read_exact(fd, hdr, sizeof(hdr)) != 1)
+			return 0;
+		head_type = hdr[2];
+		head_flags = read_le16(hdr + 3);
+		head_size = read_le16(hdr + 5);
+		if (head_size < 7 || head_size > fsize - off)
+			return 0;
+
+		if (head_type == 0x73 && (head_flags & 0x0080))
+			return 1;	/* MHD_PASSWORD: encrypted archive headers */
+		if (head_type == 0x74 && (head_flags & 0x0004))
+			return 1;	/* LHD_PASSWORD: encrypted file */
+		if (head_type == 0x7B)
+			return 0;	/* ENDARC_HEAD */
+
+		if ((head_flags & 0x8000) || head_type == 0x74) {
+			uint8_t addbuf[4];
+
+			if (head_size < 11)
+				return 0;
+			if (read_exact(fd, addbuf, sizeof(addbuf)) != 1)
+				return 0;
+			add_size = read_le32(addbuf);
+			if (head_type == 0x74 && (head_flags & 0x0100)) {
+				uint8_t hibuf[4];
+
+				if (head_size < 36)
+					return 0;
+				if (lseek(fd, (off_t)(off + 32), SEEK_SET) == (off_t)-1)
+					return 0;
+				if (read_exact(fd, hibuf, sizeof(hibuf)) != 1)
+					return 0;
+				add_size |= (uint64_t)read_le32(hibuf) << 32;
+			}
+		}
+
+		if (add_size > fsize - off - head_size)
+			return 0;
+		off += (uint64_t)head_size + add_size;
+	}
+	return 0;
+}
+
+static int
+check_rar5(int fd, uint64_t fsize)
+{
+	uint64_t off = 8;
+	int blocks;
+
+	for (blocks = 0; blocks < 1024 && off + 6 <= fsize; blocks++) {
+		uint8_t crcbuf[4];
+		uint64_t header_size = 0, head_type = 0, head_flags = 0;
+		uint64_t extra_size = 0, data_size = 0;
+		uint64_t body_start, body_end, cur;
+		size_t sz_len = 0, n1 = 0, n2 = 0, ne = 0, nd = 0;
+
+		if (lseek(fd, (off_t)off, SEEK_SET) == (off_t)-1)
+			return 0;
+		if (read_exact(fd, crcbuf, sizeof(crcbuf)) != 1)
+			return 0;
+		if (!read_vint_fd(fd, &header_size, &sz_len))
+			return 0;
+		if (header_size == 0 || header_size > 2U * 1024U * 1024U)
+			return 0;
+
+		body_start = off + 4 + sz_len;
+		if (body_start > fsize || header_size > fsize - body_start)
+			return 0;
+		body_end = body_start + header_size;
+
+		if (!read_vint_fd(fd, &head_type, &n1))
+			return 0;
+		if (head_type == 4)
+			return 1;	/* HEAD_CRYPT: encrypted archive headers */
+		if (head_type == 5)
+			return 0;	/* HEAD_ENDARC */
+
+		if (!read_vint_fd(fd, &head_flags, &n2))
+			return 0;
+		cur = body_start + n1 + n2;
+		if (head_flags & 0x0001) {
+			if (!read_vint_fd(fd, &extra_size, &ne))
+				return 0;
+			cur += ne;
+		}
+		if (head_flags & 0x0002) {
+			if (!read_vint_fd(fd, &data_size, &nd))
+				return 0;
+			cur += nd;
+		}
+		if (cur > body_end)
+			return 0;
+
+		if (head_type == 2 && (head_flags & 0x0001) && extra_size > 0) {
+			uint64_t epos;
+
+			if (extra_size > body_end - cur)
+				return 0;
+			epos = body_end - extra_size;
+			while (epos < body_end) {
+				uint64_t rec_size = 0, rec_type = 0, rec_start;
+				size_t rsz_len = 0, rt_len = 0;
+
+				if (lseek(fd, (off_t)epos, SEEK_SET) == (off_t)-1)
+					return 0;
+				if (!read_vint_fd(fd, &rec_size, &rsz_len) || rec_size == 0)
+					break;
+				rec_start = epos + rsz_len;
+				if (rec_start > body_end || rec_size > body_end - rec_start)
+					break;
+				if (!read_vint_fd(fd, &rec_type, &rt_len) || rt_len > rec_size)
+					break;
+				if (rec_type == 0x01)
+					return 1;	/* FHEXTRA_CRYPT: encrypted file */
+				epos = rec_start + rec_size;
+			}
+		}
+
+		if (data_size > fsize - body_end)
+			return 0;
+		off = body_end + data_size;
+	}
+	return 0;
+}
+
+/*
+ * check_rarfile - check for password protected rarfiles (RAR4 and RAR5)
+ */
 int
 check_rarfile(const char *filename)
 {
-	int             fd;
-	short           HEAD_CRC;
-	char            HEAD_TYPE;
-	short           HEAD_FLAGS;
-	short           HEAD_SIZE;
-	long            ADD_SIZE;
-	long            block_size;
+	static const uint8_t rar4_sig[7] = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00 };
+	static const uint8_t rar5_sig[8] = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00 };
+	int fd, pw = 0;
+	struct stat st;
+	uint8_t sig[8];
 
 	if ((fd = open(filename, O_RDONLY)) == -1) {
 		d_log("check_rarfile: Failed to open file (%s): %s\n", filename, strerror(errno));
 		return 0;
 	}
-	if (read(fd, &HEAD_CRC, 2) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (read(fd, &HEAD_TYPE, 1) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (read(fd, &HEAD_FLAGS, 2) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (read(fd, &HEAD_SIZE, 2) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (!(HEAD_CRC == 0x6152 && HEAD_TYPE == 0x72 && HEAD_FLAGS == 0x1a21 && HEAD_SIZE == 0x0007)) {
+	if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) || st.st_size < 7) {
 		close(fd);
-		return 0;       /* Not a rar file */
+		return 0;
 	}
-	if (HEAD_FLAGS & 0x8000) {
-		if (read(fd, &ADD_SIZE, 4) == -1) {
-			d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-		}
-		block_size = HEAD_SIZE + ADD_SIZE;
-		lseek(fd, block_size - 11 + 2, SEEK_CUR);
+	if (read_exact(fd, sig, 7) != 1) {
+		close(fd);
+		return 0;
+	}
+	if (!memcmp(sig, rar4_sig, sizeof(rar4_sig))) {
+		pw = check_rar4(fd, (uint64_t)st.st_size);
+	} else if (st.st_size >= 8 && !memcmp(sig, rar5_sig, 7) &&
+	           read_exact(fd, sig + 7, 1) == 1 && sig[7] == rar5_sig[7]) {
+		pw = check_rar5(fd, (uint64_t)st.st_size);
 	} else {
-		block_size = HEAD_SIZE;
-		lseek(fd, block_size - 7 + 2, SEEK_CUR);
-	}
-	if (read(fd, &HEAD_TYPE, 1) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (read(fd, &HEAD_FLAGS, 2) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (read(fd, &HEAD_SIZE, 2) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (HEAD_TYPE != 0x73) {
 		close(fd);
-		d_log("check_rarfile: Broken file? File has wrong header\n");
-		return 0;       /* wrong header - broken(?) */
+		return 0;	/* Not a rar file */
 	}
-	if (HEAD_FLAGS & 0x02) {
-		if (read(fd, &ADD_SIZE, 4) == -1) {
-			d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-		}
-		block_size = HEAD_SIZE + ADD_SIZE;
-		lseek(fd, block_size - 11 + 2, SEEK_CUR);
-	} else {
-		block_size = HEAD_SIZE;
-		lseek(fd, block_size - 7 + 2, SEEK_CUR);
-	}
-	if (read(fd, &HEAD_TYPE, 1) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (read(fd, &HEAD_FLAGS, 2) == -1) {
-		d_log("check_rarfile: read() failed: %s\n", strerror(errno));
-	}
-	if (HEAD_TYPE != 0x74) {
-		close(fd);
-		d_log("check_rarfile: Broken file? File has wrong header\n");
-		return 0;       /* wrong header - broken(?) */
-	}
-	if (HEAD_FLAGS & 0x04) {
-		close(fd);
-		d_log("check_rarfile: %s have pw protection\n", filename);
-		return 1;
-	}
-	d_log("check_rarfile: %s do not have pw protection\n", filename);
+
+	d_log("check_rarfile: %s %s pw protection\n", filename, pw ? "has" : "does not have");
 	close(fd);
-	return 0;
+	return pw;
 }
 
+
+int
+extract_diz(const char *zipfile)
+{
+	char		uzfn[NAME_MAX + 3];
+	char		*unzip_diz_args[] = { unzip_bin, "-qqjnCLL", uzfn, "file_id.diz", NULL };
+	struct stat	st;
+	int		rc;
+
+	snprintf(uzfn, sizeof(uzfn), "./%s", zipfile);
+	rc = execute_argv(unzip_diz_args);
+	if (lstat("file_id.diz", &st) == 0 && !S_ISREG(st.st_mode)) {
+		d_log("extract_diz: refusing non-regular file_id.diz extracted from %s\n", zipfile);
+		unlink("file_id.diz");
+		return -1;
+	}
+	return rc;
+}
 
 /*
  * check_zipfile - check rarfile for pw protection and strips zip for banned files, and extracts .nfo
@@ -1506,10 +1699,12 @@ check_zipfile(const char *dirname, const char *zipfile, int do_nfo)
 {
 	int             ret = 0;
 	char            path_buf[PATH_MAX];
+	struct stat     linfo;
+	int             is_reg;
 #if (extract_nfo)
 	char            nfo_buf[NAME_MAX];
+	int             have_nfo = 0;
 	time_t          t = 0;
-	struct stat     filestat;
 	char           *ext;
 #endif
 	DIR            *dir;
@@ -1518,16 +1713,24 @@ check_zipfile(const char *dirname, const char *zipfile, int do_nfo)
 	if (!(dir = opendir(dirname)))
 		return 0;
 	while ((dp = readdir(dir))) {
-		sprintf(path_buf, "%s/%s", dirname, dp->d_name);
+		if (!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, ".."))
+			continue;
+		safe_snprintf(path_buf, sizeof(path_buf), "%s/%s", dirname, dp->d_name);
+		is_reg = (lstat(path_buf, &linfo) == 0 && S_ISREG(linfo.st_mode));
 #if (test_for_password)
-		if (!ret)
+		if (!ret && is_reg)
 			ret = check_rarfile(path_buf);
 #endif
-		if (!strncasecmp("file_id.diz", dp->d_name, 11)) {  	// make lowercase
-			sprintf(path_buf, "%s/%s", dirname, dp->d_name);
-			rename(path_buf, "file_id.diz");
-			if (chmod("file_id.diz", 0644))
-				d_log("check_zipfile: Failed to chmod %s: %s\n", "file_id.diz", strerror(errno));
+		if (!strcasecmp("file_id.diz", dp->d_name)) {  	// make lowercase
+			if (!is_reg) {
+				d_log("check_zipfile: skipping non-regular %s\n", dp->d_name);
+				continue;
+			}
+			if (rename(path_buf, "file_id.diz") == 0) {
+				if (chmod("file_id.diz", 0644))
+					d_log("check_zipfile: Failed to chmod %s: %s\n", "file_id.diz", strerror(errno));
+			} else
+				d_log("check_zipfile: Failed to move %s: %s\n", path_buf, strerror(errno));
 			continue;
 		}
 #if (zip_clean)
@@ -1545,35 +1748,41 @@ check_zipfile(const char *dirname, const char *zipfile, int do_nfo)
 		}
 #endif
 #if (extract_nfo)
+		if (!is_reg)
+			continue;
 		ext = find_last_of(dp->d_name, ".");
 		if (*ext == '.')
 			ext++;
 		if (strcomp("nfo", ext)) {
-			stat(path_buf, &filestat);
-			if ((t && filestat.st_ctime < t) || !t) {
+			if (!have_nfo || linfo.st_ctime < t) {
 				strlcpy(nfo_buf, dp->d_name, NAME_MAX);
-				t = filestat.st_ctime;
+				t = linfo.st_ctime;
+				have_nfo = 1;
 				continue;
 			}
 		}
 #endif
 	}
 #if (extract_nfo)
-	if (t) {
+	if (have_nfo) {
 		if (!do_nfo) {
-			sprintf(path_buf, "%s/%s", dirname, nfo_buf);
+			safe_snprintf(path_buf, sizeof(path_buf), "%s/%s", dirname, nfo_buf);
 			strtolower(nfo_buf);
-			rename(path_buf, nfo_buf);
-			if (chmod(nfo_buf, 0644))
-				d_log("check_zipfile: Failed to chmod %s: %s\n", nfo_buf, strerror(errno));
-			d_log("check_zipfile: nfo extracted - %s\n", nfo_buf);
+			if (rename(path_buf, nfo_buf) == 0) {
+				if (chmod(nfo_buf, 0644))
+					d_log("check_zipfile: Failed to chmod %s: %s\n", nfo_buf, strerror(errno));
+				d_log("check_zipfile: nfo extracted - %s\n", nfo_buf);
+			} else
+				d_log("check_zipfile: Failed to move %s: %s\n", path_buf, strerror(errno));
 		} else
 			d_log("check_zipfile: nfo NOT extracted - a nfo already exist in dir\n");
 	}
 #endif
 	rewinddir(dir);
 	while ((dp = readdir(dir))) {
-		sprintf(path_buf, "%s/%s", dirname, dp->d_name);
+		if (!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, ".."))
+			continue;
+		safe_snprintf(path_buf, sizeof(path_buf), "%s/%s", dirname, dp->d_name);
 		unlink(path_buf);
 	}
 	closedir(dir);
@@ -1591,7 +1800,9 @@ void removedir(const char *dirname)
 		return;
 	rewinddir(dir);
 	while ((dp = readdir(dir))) {
-		sprintf(path_buf, "%s/%s", dirname, dp->d_name);
+		if (!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, ".."))
+			continue;
+		safe_snprintf(path_buf, sizeof(path_buf), "%s/%s", dirname, dp->d_name);
 		unlink(path_buf);
 	}
 	closedir(dir);
@@ -1639,6 +1850,7 @@ void create_dirlist(const char *dirnames, char *affillist, const int limit)
 				} else {
 					d_log("create_dirlist: Too many dirs - unable to add more.\n");
 					d_log("create_dirlist: List so far = '%s'\n", affillist);
+					closedir(dir);
 					ng_free(dlist);
 					return;
 				}

@@ -50,6 +50,7 @@ main(int argc, char **argv)
 		exit(EXIT_SUCCESS);
 	}
 
+	memset(&g, 0, sizeof(g));
 	g.l.race = malloc(PATH_MAX);
 	g.l.sfv = malloc(PATH_MAX);
 
@@ -120,8 +121,7 @@ main(int argc, char **argv)
 END:
 	free(g.l.race);
 	free(g.l.sfv);
-	free(g.gi);
-	free(g.ui);
+	updatestats_free(&g);
 
 	exit(EXIT_SUCCESS);
 }

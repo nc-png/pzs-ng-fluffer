@@ -189,7 +189,6 @@ main(int argc, char **argv)
 #endif
 	char           *fileext = NULL;
 	char           *target = 0;
-	char	       *vinfo = 0;
 	char	       *ext = 0;
 	char           *crc_arg = NULL;
 	char           *complete_msg = 0;
@@ -435,7 +434,7 @@ main(int argc, char **argv)
 		g.v.file.size = 0;
 	} else {
 		g.v.file.size = fileinfo.st_size;
-		d_log("zipscript-c: File size was: %d\n", g.v.file.size);
+		d_log("zipscript-c: File size was: %lld\n", (long long)g.v.file.size);
 	}
 
 	d_log("zipscript-c: Setting race times\n");
@@ -463,15 +462,16 @@ main(int argc, char **argv)
 		dur = est;
 #ifdef STATX_BTIME
 		/* better: the file's birth time, where the filesystem has one.  Not
-		 * used when it is far from the estimate - a resumed upload or a file
-		 * that was already there keeps the birth time of the first attempt. */
+		 * used when it is far from the estimate: a resumed upload or a file
+		 * that was already there keeps the birth time of the first attempt,
+		 * and a file put in place just now was not born when it was sent. */
 		{
 			struct statx	stx;
 
 			if (g.v.file.size != 0 && statx(AT_FDCWD, g.v.file.name, 0, STATX_BTIME, &stx) == 0 && (stx.stx_mask & STATX_BTIME)) {
 				double d = (double)(g.v.total.stop_time.tv_sec - (time_t)stx.stx_btime.tv_sec) +
 					((double)g.v.total.stop_time.tv_usec - stx.stx_btime.tv_nsec / 1000.0) / 1000000.0;
-				if (d >= 0.001 && d <= 2 * est + 1) {
+				if (d >= 0.001 && d <= 2 * est + 1 && d >= est / 2 - 1) {
 					dur = d;
 					d_log("zipscript-c: Transfer took %.6fs by birth time (%.6fs by speed)\n", d, est);
 				} else
@@ -494,7 +494,6 @@ main(int argc, char **argv)
 	g.l.leader = ng_realloc2(g.l.leader, n, 1, 1, 1);
 	g.l.sfv_incomplete = 0;
 	target = ng_realloc2(target, n + 256, 1, 1, 1);
-	vinfo = ng_realloc2(vinfo, sizeof(struct VIDEO *), 1, 1, 1);
 	g.ui = ng_realloc2(g.ui, sizeof(struct USERINFO *) * ng_max_racers, 1, 1, 1);
 	g.gi = ng_realloc2(g.gi, sizeof(struct GROUPINFO *) * ng_max_racers, 1, 1, 1);
 	d_log("zipscript-c: Copying data g.l into memory\n");
@@ -801,8 +800,15 @@ main(int argc, char **argv)
 					zip_status = execute_argv(unzip_args);
 				}
 #endif
-				if (zip_status != 0 || (allow_error2_in_unzip == TRUE && errno > 2 )) {
-					d_log("zipscript-c: Integrity check failed (#%d): %s\n", errno, strerror(errno));
+				if (!unzip_status_ok(zip_status, allow_error2_in_unzip)) {
+					if (zip_status == -1)
+						d_log("zipscript-c: Integrity check failed (exec/wait error): %s\n", strerror(errno));
+					else if (WIFEXITED(zip_status))
+						d_log("zipscript-c: Integrity check failed (unzip exit code %d)\n", WEXITSTATUS(zip_status));
+					else if (WIFSIGNALED(zip_status))
+						d_log("zipscript-c: Integrity check failed (unzip killed by signal %d)\n", WTERMSIG(zip_status));
+					else
+						d_log("zipscript-c: Integrity check failed (status %d)\n", zip_status);
 					sprintf(g.v.misc.error_msg, BAD_ZIP);
 					mark_as_bad(g.v.file.name);
 					write_log = g.v.misc.write_log;
@@ -852,11 +858,8 @@ main(int argc, char **argv)
 				}
 			}
 			if (!fileexists("file_id.diz")) {
-				char uzfn[NAME_MAX + 3]; snprintf(uzfn, sizeof(uzfn), "./%s", g.v.file.name);
-				char *unzip_diz_args[] = { unzip_bin, "-qqjnCLL", uzfn, "file_id.diz", NULL };
-
 				d_log("zipscript-c: file_id.diz does not exist, trying to extract it from %s\n", g.v.file.name);
-				if (execute_argv(unzip_diz_args) != 0)
+				if (extract_diz(g.v.file.name) != 0)
 					d_log("zipscript-c: No file_id.diz found (#%d): %s\n", errno, strerror(errno));
 				else {
 					char *fdiz = findfile(dir, "file_id.diz.bad");
@@ -927,7 +930,7 @@ main(int argc, char **argv)
 				if (deny_double_sfv == TRUE && findfileextcount(dir, ".sfv") > 1 && sfv_compare_size(".sfv", g.v.file.size) > 0) {
 					write_log = g.v.misc.write_log;
 					g.v.misc.write_log = 1;
-					d_log("zipscript-c: DEBUG: sfv_compare_size=%d\n", sfv_compare_size(".sfv", g.v.file.size));
+					d_log("zipscript-c: DEBUG: sfv_compare_size=%lld\n", (long long)sfv_compare_size(".sfv", g.v.file.size));
 					d_log("zipscript-c: No double sfv allowed\n");
 					error_msg = convert(&g.v, g.ui, g.gi, deny_double_msg);
 					writelog(&g, error_msg, general_doublesfv_type);
@@ -949,7 +952,7 @@ main(int argc, char **argv)
 					g.v.misc.write_log = write_log;
 					break;
 				} else if (findfileextcount(dir, ".sfv") > 1 && sfv_compare_size(".sfv", g.v.file.size) > 0) {
-					d_log("zipscript-c: DEBUG: sfv_compare_size=%d\n", sfv_compare_size(".sfv", g.v.file.size));
+					d_log("zipscript-c: DEBUG: sfv_compare_size=%lld\n", (long long)sfv_compare_size(".sfv", g.v.file.size));
 					d_log("zipscript-c: Reading remainders of old sfv\n");
 					readsfv(g.l.sfv, &g.v, 1);
 					cnt = g.v.total.files - g.v.total.files_missing;
@@ -973,7 +976,7 @@ main(int argc, char **argv)
 					g.v.total.files = g.v.total.files_missing = 0;
 				} else {
 					if (!fileexists(g.l.sfv)) {
-						d_log("zipscript-c: DEBUG: sfv_compare_size=%d\n", sfv_compare_size(".sfv", g.v.file.size));
+						d_log("zipscript-c: DEBUG: sfv_compare_size=%lld\n", (long long)sfv_compare_size(".sfv", g.v.file.size));
 						d_log("zipscript-c: Hmm.. Seems the old .sfv was deleted. Allowing new one.\n");
 						unlink(g.l.race);
 					} else

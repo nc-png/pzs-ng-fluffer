@@ -432,7 +432,7 @@ main(int argc, char *argv[])
 						zip_status = execute_argv(unzip_args);
 					}
 #endif
-					if (zip_status == 0 || (allow_error2_in_unzip == TRUE && errno < 3 )) {
+					if (unzip_status_ok(zip_status, allow_error2_in_unzip)) {
 						writerace(g.l.race, &g.v, crc, F_CHECKED);
 					} else {
 						writerace(g.l.race, &g.v, crc, F_BAD);
@@ -454,10 +454,7 @@ main(int argc, char *argv[])
 					seekdir(dir, tempstream);
 #endif
 					if (!fileexists("file_id.diz")) {
-						char uzfn[NAME_MAX + 3]; snprintf(uzfn, sizeof(uzfn), "./%s", g.v.file.name);
-						char *unzip_diz_args[] = { unzip_bin, "-qqjnCLL", uzfn, "file_id.diz", NULL };
-
-						if (execute_argv(unzip_diz_args) != 0) {
+						if (extract_diz(g.v.file.name) != 0) {
 							d_log("rescan: No file_id.diz found (#%d): %s\n", errno, strerror(errno));
 						} else {
 							if (fileexists("file_id.diz.bad")) {
@@ -610,7 +607,7 @@ main(int argc, char *argv[])
 			if (*ext == '.')
 				ext++;
 
-			if (!update_lock(&g.v, 1, 0)) {
+			if (update_lock(&g.v, 1, 0) <= 0) {
 				d_log("rescan: Another process wants the lock - will comply and remove lock, then exit.\n");
 				closedir(dir);
 				closedir(parent);
@@ -758,7 +755,9 @@ main(int argc, char *argv[])
 		}
 #if (create_missing_sample_link)
 		if (g.l.sample_incomplete) {
-			if (findfileextsub(".", sample_types, sample_list) || matchpartialdirname(missing_sample_check_ignore_list, g.v.misc.release_name, missing_sample_check_ignore_dividers)) {
+			if (findfileextsub(".", sample_types, sample_list) ||
+			    (g.l.in_cd_dir && findfileextsub("..", sample_types, sample_list)) ||
+			    matchpartialdirname(missing_sample_check_ignore_list, g.v.misc.release_name, missing_sample_check_ignore_dividers)) {
 				d_log("rescan: Removing missing-sample indicator (if any)\n");
 				remove_sample_indicator(&g);
 			} else if (matchpath(check_for_missing_sample_dirs, g.l.path) && (!matchpath(group_dirs, g.l.path) || create_incomplete_links_in_group_dirs)) {
@@ -768,25 +767,20 @@ main(int argc, char *argv[])
 						d_log("rescan: create_incomplete_sample() returned something\n");
 					}
 				} else {
-					if (findfileextsub("..", sample_types, sample_list)) {
-						d_log("rescan: Removing missing-sample indicator (if any)\n");
-						remove_sample_indicator(&g);
-					} else {
-						d_log("rescan: Creating missing-sample indicator (base) %s.\n", g.l.sample_incomplete);
+					d_log("rescan: Creating missing-sample indicator (base) %s.\n", g.l.sample_incomplete);
 
-						/* This is not pretty, but should be functional. */
-						if ((inc_point[0] = find_last_of(g.l.path, "/")) != g.l.path)
-							*inc_point[0] = '\0';
-						if ((inc_point[1] = find_last_of(g.v.misc.release_name, "/")) != g.v.misc.release_name)
-							*inc_point[1] = '\0';
-						if (create_incomplete_sample()) {
-							d_log("rescan: create_incomplete_sample() returned something\n");
-						}
-						if (*inc_point[0] == '\0')
-							*inc_point[0] = '/';
-						if (*inc_point[1] == '\0')
-							*inc_point[1] = '/';
+					/* This is not pretty, but should be functional. */
+					if ((inc_point[0] = find_last_of(g.l.path, "/")) != g.l.path)
+						*inc_point[0] = '\0';
+					if ((inc_point[1] = find_last_of(g.v.misc.release_name, "/")) != g.v.misc.release_name)
+						*inc_point[1] = '\0';
+					if (create_incomplete_sample()) {
+						d_log("rescan: create_incomplete_sample() returned something\n");
 					}
+					if (*inc_point[0] == '\0')
+						*inc_point[0] = '/';
+					if (*inc_point[1] == '\0')
+						*inc_point[1] = '/';
 				}
 			}
 		}

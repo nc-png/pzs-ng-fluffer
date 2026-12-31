@@ -1,6 +1,7 @@
 #ifndef _RACE_FILE_H_
 #define _RACE_FILE_H_
 
+#include <dirent.h>
 #include <stdbool.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -64,11 +65,10 @@ extern int update_lock(struct VARS *, unsigned int, unsigned int);
 extern short match_file(char *,	char *);
 extern int check_rarfile(const char *);
 extern int check_zipfile(const char *, const char *, int);
+extern int extract_diz(const char *);
 extern void removedir(const char *);
 extern void create_dirlist(const char *, char *, const int);
 extern int filebanned_match(const char *);
 extern int lenient_compare(char *, char *);
 extern int read_headdata(const char *);
-extern bool create_lock_link(struct VARS *);
-extern void remove_lock_link(struct VARS *);
 #endif

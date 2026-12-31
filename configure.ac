@@ -53,34 +53,24 @@ LZLIB_NG=""
 AC_ARG_WITH([zlib_ng_path], [Path to zlib-ng library directory])
 AC_ARG_WITH([zlib_ng_include], [Path to zlib-ng include directory])
 
-AC_MSG_CHECKING([for pclmulqdq support])
-if $GREP -q "pclmulqdq" /proc/cpuinfo; then
-  AC_MSG_RESULT([yes!])
-  HAVE_PCLMULQDQQ=true
+if test -n "${with_zlib_ng_path}" && test -n "${with_zlib_ng_include}"; then
+  CFLAGS="$CFLAGS -I${with_zlib_ng_include}"
+  LDFLAGS="$LDFLAGS -L${with_zlib_ng_path}"
+
+  AC_MSG_NOTICE([using custom paths for zlib-ng support: "${with_zlib_ng_path}" ])
+
+  AC_CHECK_LIB(z-ng, zng_crc32,
+  [LZLIB_NG="-lz-ng"],
+  AC_MSG_ERROR([zlib library not found - please install]))
 else
-  AC_MSG_RESULT([no])
+  AC_CHECK_LIB(z-ng, zng_crc32,
+  [LZLIB_NG="-lz-ng"],
+  [AC_MSG_NOTICE([zlib-ng support not enabled, for custom paths use with --with-zlib_ng_path=/custom/path --with-zlib_ng_include=/custom/path])])
 fi
 
-if [[ "$HAVE_PCLMULQDQQ" == true ]]; then
-  if [[ -n "${with_zlib_ng_path}" ]] && [[ -n "${with_zlib_ng_include}" ]]; then
-    CFLAGS="$CFLAGS -I${with_zlib_ng_include}"
-    LDFLAGS="$LDFLAGS -L${with_zlib_ng_path}"
-
-    AC_MSG_NOTICE([using custom paths for zlib-ng support: "${with_zlib_ng_path}" ])
-
-    AC_CHECK_LIB(z-ng, zng_crc32, 
-    [LZLIB_NG="-lz-ng"],
-    AC_MSG_ERROR([zlib library not found - please install]))
-  else
-    AC_CHECK_LIB(z-ng, zng_crc32, 
-    [LZLIB_NG="-lz-ng"],
-    [AC_MSG_NOTICE([zlib-ng support not enabled, for custom paths use with --with-zlib_ng_path=/custom/path --with-zlib_ng_include=/custom/path])])
-  fi
-
-  if [[ -n "$LZLIB_NG" ]]; then
-    LIBS="$LZLIB_NG"
-    AC_DEFINE([USING_ZLIB_NG], [1], [Define if zlib-ng is available])
-  fi
+if test -n "$LZLIB_NG"; then
+  LIBS="$LZLIB_NG"
+  AC_DEFINE([USING_ZLIB_NG], [1], [Define if zlib-ng is available])
 fi
 
 
@@ -197,6 +187,66 @@ if test "$static" = "yes"; then
 else
   AC_MSG_RESULT([NOTICE: linking dynamically.])
 fi
+
+dnl Hardening flags (probed for toolchain/OS/static compatibility)
+HARDEN_LDFLAGS=""
+AC_ARG_ENABLE(hardening,
+        AS_HELP_STRING([--disable-hardening], [disable compiler and linker hardening flags]),
+        [enable_hardening="$enableval"],
+        [enable_hardening="yes"]
+)
+if test "x$enable_hardening" != "xno"; then
+  AC_MSG_CHECKING([for -fstack-protector-strong])
+  saved_CFLAGS="$CFLAGS"
+  CFLAGS="$CFLAGS -fstack-protector-strong"
+  AC_LINK_IFELSE([AC_LANG_PROGRAM([], [char b[16]; b[0] = 0; return b[0];])],
+    [AC_MSG_RESULT([yes])],
+    [CFLAGS="$saved_CFLAGS"; AC_MSG_RESULT([no])])
+
+  case " $CFLAGS " in
+    *" -fsanitize="*|*" -O0 "*|*" -D_FORTIFY_SOURCE"*) ;;
+    *)
+      AC_MSG_CHECKING([for -D_FORTIFY_SOURCE=2])
+      AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [
+#if !defined(__OPTIMIZE__) || __OPTIMIZE__ <= 0 || defined(_FORTIFY_SOURCE)
+#error skip
+#endif
+])], [
+        saved_CFLAGS="$CFLAGS"
+        CFLAGS="$CFLAGS -D_FORTIFY_SOURCE=2"
+        AC_LINK_IFELSE([AC_LANG_PROGRAM([], [return 0;])],
+          [AC_MSG_RESULT([yes])],
+          [CFLAGS="$saved_CFLAGS"; AC_MSG_RESULT([no])])
+      ], [AC_MSG_RESULT([skipped])])
+      ;;
+  esac
+
+  is_static="no"
+  if test "x$static" = "xyes"; then is_static="yes"; fi
+  case " $CFLAGS $LDFLAGS " in *" -static "*) is_static="yes" ;; esac
+
+  if test "x$is_static" = "xno"; then
+    AC_MSG_CHECKING([for -fPIE -pie])
+    saved_CFLAGS="$CFLAGS"; saved_LDFLAGS="$LDFLAGS"
+    CFLAGS="$CFLAGS -fPIE"; LDFLAGS="$LDFLAGS -pie"
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([], [return 0;])],
+      [HARDEN_LDFLAGS="$HARDEN_LDFLAGS -pie"; AC_MSG_RESULT([yes])],
+      [CFLAGS="$saved_CFLAGS"; LDFLAGS="$saved_LDFLAGS"; AC_MSG_RESULT([no])])
+  fi
+
+  for hflag in -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack; do
+    if test "x$is_static" = "xyes" && test "x$hflag" = "x-Wl,-z,now"; then
+      continue
+    fi
+    AC_MSG_CHECKING([for $hflag])
+    saved_LDFLAGS="$LDFLAGS"
+    LDFLAGS="$LDFLAGS $hflag"
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([], [return 0;])],
+      [HARDEN_LDFLAGS="$HARDEN_LDFLAGS $hflag"; AC_MSG_RESULT([yes])],
+      [LDFLAGS="$saved_LDFLAGS"; AC_MSG_RESULT([no])])
+  done
+fi
+AC_SUBST(HARDEN_LDFLAGS)
 
 dnl Install-path
 AC_ARG_WITH(install-path,

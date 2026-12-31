@@ -254,7 +254,7 @@ convert_group(struct VARS *raceI, struct GROUPINFO *groupI, char *instr, short i
 				out_p += bappend(out_p, out_end, "%*.*s", val1, val2, (char *)groupI->name);
 				break;
 			case 'b':
-				out_p += bappend(out_p, out_end, "%*i", val1, (int)groupI->bytes);
+				out_p += bappend(out_p, out_end, "%*lld", val1, (long long)groupI->bytes);
 				break;
 			case 'k':
 				out_p += bappend(out_p, out_end, "%*.*f", val1, val2, (double)(groupI->bytes / 1024.));
@@ -535,8 +535,8 @@ convert(struct VARS *raceI, struct USERINFO **userI, struct GROUPINFO **groupI, 
 			}
 				break;
 			case 'b':
-				out_p += bappend(out_p, out_end, "%*u", val1, (unsigned int)raceI->total.size);
-				break;	/* what about files bigger than 4gb? */
+				out_p += bappend(out_p, out_end, "%*lld", val1, (long long)raceI->total.size);
+				break;
 /*			case 'B':
  *				out_p += bappend(out_p, out_end, "\\002");
  *				break;
@@ -689,7 +689,23 @@ convert(struct VARS *raceI, struct USERINFO **userI, struct GROUPINFO **groupI, 
 				out_p += bappend(out_p, out_end, "%*.*f", val1, val2, (double)((raceI->total.bad_size >> 10) / 1024.));
 				break;
 			case 'p':
-				out_p += bappend(out_p, out_end, "%*.*f", val1, val2, (double)((raceI->total.files - raceI->total.files_missing) * 100. / raceI->total.files));
+			{
+				double pct = 0.0;
+				if (raceI->total.files > 0) {
+					pct = (double)(raceI->total.files - raceI->total.files_missing) * 100.0 / raceI->total.files;
+					/* never round up to 100% while files are still missing */
+					if (raceI->total.files_missing > 0) {
+						int prec = val2 < 0 ? 6 : (val2 > 12 ? 12 : val2);
+						double scale = 1.0;
+						int i;
+						for (i = 0; i < prec; i++)
+							scale *= 10.0;
+						if (pct > 100.0 - 1.0 / scale)
+							pct = 100.0 - 1.0 / scale;
+					}
+				}
+				out_p += bappend(out_p, out_end, "%*.*f", val1, val2, pct);
+			}
 				break;
 			case 'P':
 				out_p += bappend(out_p, out_end, "%*.*f", val1, val2, (double)(raceI->total.bad_size / 1024.));
