@@ -219,6 +219,9 @@ namespace eval ::ngBot::module::glftpd {
 				set nukee $announce(NUKEES)
 				set nukee [${np}::replacevar $nukee "%u_name" [lindex $entry 0]]
 				set nukee [${np}::replacevar $nukee "%size" $mb]
+				if {[string first "%hsize" $nukee] != -1} {
+					set nukee [${np}::replacevar $nukee "%hsize" [${np}::format_mb [expr {[lindex $entry 1] / 1024.0}] $nuke(SECTION)]]
+				}
 				append nuke(NUKEE) $nukee $theme(SPLITTER)
 			}
 		}
@@ -241,8 +244,18 @@ namespace eval ::ngBot::module::glftpd {
 	proc gluserids {} {
 		variable np
 		variable ${np}::location
+		variable cached_userids
+		variable cached_userids_sig
+
+		set p $location(PASSWD)
+		if {![catch {file stat $p st}]} {
+			set sig "$p:$st(mtime):$st(size)"
+			if {[info exists cached_userids_sig] && $cached_userids_sig eq $sig} {
+				return $cached_userids
+			}
+		}
 		set userlist {}
-		if {![catch {set fh [open $location(PASSWD) r]} error]} {
+		if {![catch {set fh [open $p r]} error]} {
 			while {![eof $fh]} {
 				## user:password:uid:gid:date:homedir:irrelevant
 				set line [split [gets $fh] ":"]
@@ -250,6 +263,10 @@ namespace eval ::ngBot::module::glftpd {
 				lappend userlist [lindex $line 2] [lindex $line 0]
 			}
 			close $fh
+			if {[info exists sig]} {
+				set cached_userids $userlist
+				set cached_userids_sig $sig
+			}
 		} else {
 			putlog "\[ngBot\] Error :: Could not open passwd ($error)."
 		}
@@ -259,8 +276,18 @@ namespace eval ::ngBot::module::glftpd {
 	proc glgroupids {} {
 		variable np
 		variable ${np}::location
+		variable cached_groupids
+		variable cached_groupids_sig
+
+		set p $location(GROUP)
+		if {![catch {file stat $p st}]} {
+			set sig "$p:$st(mtime):$st(size)"
+			if {[info exists cached_groupids_sig] && $cached_groupids_sig eq $sig} {
+				return $cached_groupids
+			}
+		}
 		set grouplist {}
-		if {![catch {set fh [open $location(GROUP) r]} error]} {
+		if {![catch {set fh [open $p r]} error]} {
 			while {![eof $fh]} {
 				## group:description:gid:irrelevant
 				set line [split [gets $fh] ":"]
@@ -268,6 +295,10 @@ namespace eval ::ngBot::module::glftpd {
 				lappend grouplist [lindex $line 2] [lindex $line 0]
 			}
 			close $fh
+			if {[info exists sig]} {
+				set cached_groupids $grouplist
+				set cached_groupids_sig $sig
+			}
 		} else {
 			putlog "\[ngBot\] Error :: Could not open group ($error)."
 		}
@@ -417,6 +448,9 @@ namespace eval ::ngBot::module::glftpd {
 			set output [${np}::replacevar $output "%g_name" $group]
 			set output [${np}::replacevar $output "%files" $files]
 			set output [${np}::replacevar $output "%mbytes" [format "%.1f" [expr {$kbytes / 1024.0}]]]
+			if {[string first "%size" $output] != -1} {
+				set output [${np}::replacevar $output "%size" [${np}::format_mb [expr {$kbytes / 1024.0}] "NEW"]]
+			}
 			set output [${np}::replacepath $output $sectionpath $dirpath]
 			${np}::sndone $rcvr [${np}::replacebasic $output "NEW"]
 		}
@@ -488,6 +522,9 @@ namespace eval ::ngBot::module::glftpd {
 			set output [${np}::replacevar $output "%multiplier" $multiplier]
 			set output [${np}::replacevar $output "%reason" $reason]
 			set output [${np}::replacevar $output "%mbytes" [format "%.1f" [expr {$kbytes / 1024.0}]]]
+			if {[string first "%size" $output] != -1} {
+				set output [${np}::replacevar $output "%size" [${np}::format_mb [expr {$kbytes / 1024.0}] $type]]
+			}
 			set output [${np}::replacepath $output $sectionpath $dirpath]
 			${np}::sndone $rcvr [${np}::replacebasic $output $type]
 		}
@@ -558,6 +595,9 @@ namespace eval ::ngBot::module::glftpd {
 			set output [${np}::replacevar $output "%g_name" $group]
 			set output [${np}::replacevar $output "%files" $files]
 			set output [${np}::replacevar $output "%mbytes" [format "%.1f" [expr {$kbytes / 1024.0}]]]
+			if {[string first "%size" $output] != -1} {
+				set output [${np}::replacevar $output "%size" [${np}::format_mb [expr {$kbytes / 1024.0}] "SEARCH"]]
+			}
 			set output [${np}::replacepath $output "/site/*" $dirpath]
 			${np}::sndone $rcvr [${np}::replacebasic $output "SEARCH"]
 		}
@@ -891,35 +931,55 @@ namespace eval ::ngBot::module::glftpd {
 		variable ${np}::invite_channels
 		variable ${np}::invite_channels_rights
 
-		if {![${np}::eventhandler precommand INVITEUSER [list $nick $user $group $flags]]} {return}
+		## Reject malformed nicks before running hooks (CHGHOST/NickDb/AutoIRCFlag).
+		if {![regexp {^[^\s,:]+$} $nick]} {
+			putlog "\[ngBot\] Error :: Unable to invite \"$nick\", invalid nick."
+			return 0
+		}
 
-		## Invite the user to the defined channels.
-		foreach chan $invite_channels {
-			if {[${ns}::rightscheck $invite_channels_rights $user $group $flags]} {
-				${ns}::invitechan $nick $chan
+		## SITE DELUSER only adds flag 6, so rights such as "1" or "=STAFF" still match.
+		if {[${ns}::flagcheck $flags "6"]} {
+			putlog "\[ngBot\] Error :: Not inviting \"$nick\", \"$user\" is deleted."
+			return 0
+		}
+
+		if {![${np}::eventhandler precommand INVITEUSER [list $nick $user $group $flags]]} {return 0}
+
+		## Invite the user to the defined channels (evaluate rights once).
+		set invited 0
+		if {[llength $invite_channels] > 0 && [${ns}::rightscheck $invite_channels_rights $user $group $flags]} {
+			foreach chan $invite_channels {
+				if {[${ns}::invitechan $nick $chan]} { incr invited }
 			}
 		}
 		foreach {chan rights} [array get privchannel] {
 			if {[${ns}::rightscheck $rights $user $group $flags]} {
-				${ns}::invitechan $nick $chan
+				if {[${ns}::invitechan $nick $chan]} { incr invited }
 			}
 		}
 
-		${np}::eventhandler postcommand INVITEUSER [list $nick $user $group $flags]
+		if {$invited > 0} {
+			${np}::eventhandler postcommand INVITEUSER [list $nick $user $group $flags]
+			return 1
+		}
 
-		return
+		return 0
 	}
 
 	proc invitechan {nick chan} {
 		if {![regexp {^[^\s,:]+$} $nick]} {
 			## "INVITE <nick> #other #chan" would invite to #other.
 			putlog "\[ngBot\] Error :: Unable to invite \"$nick\" to \"$chan\", invalid nick."
+			return 0
 		} elseif {![validchan $chan] || ![botonchan $chan]} {
 			putlog "\[ngBot\] Error :: Unable to invite \"$nick\" to \"$chan\", I'm not in the channel."
-			} elseif {![botisop $chan] && ![botishalfop $chan]} {
+			return 0
+		} elseif {![botisop $chan] && ![botishalfop $chan]} {
 			putlog "\[ngBot\] Error :: Unable to invite \"$nick\" to \"$chan\", I'm not opped."
+			return 0
 		} else {
 			putquick "INVITE $nick $chan"
+			return 1
 		}
 	}
 
@@ -960,8 +1020,11 @@ namespace eval ::ngBot::module::glftpd {
 					putlog "\[ngBot\] Error :: Unable to open user file for \"$user\" ($error)."
 				}
 
-				${ns}::inviteuser $nick $user $group $flags
-
+				if {[${ns}::flagcheck $flags "6"] || ![${ns}::inviteuser $nick $user $group $flags]} {
+					## Deleted or not authorised for any channel.
+					set bad 1
+					set output "$theme(PREFIX)$announce(BADMSGINVITE)"
+				}
 			} else {
 				set bad 1
 				set output "$theme(PREFIX)$announce(BADMSGINVITE)"
@@ -972,7 +1035,8 @@ namespace eval ::ngBot::module::glftpd {
 				set output [${np}::replacevar $output "%u_name" $user]
 				set output [${np}::replacevar $output "%u_host" $host]
 				set output [${np}::replacevar $output "%g_name" $group]
-				${np}::sndall "MSGINVITE" "DEFAULT" [${np}::replacebasic $output "INVITE"]
+				set eventtype [expr {$bad == 1 ? "BADMSGINVITE" : "MSGINVITE"}]
+				${np}::sndall $eventtype "DEFAULT" [${np}::replacebasic $output "INVITE"]
 			}
 		}
 		return

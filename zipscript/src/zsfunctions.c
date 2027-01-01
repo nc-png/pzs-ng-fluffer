@@ -68,7 +68,9 @@ vd_log(const char *fmt, va_list ap)
 #endif
 
 	if ((file = fopen(debugname, "a+"))) {
-		fprintf(file, "%.24s - %.6d - %s - ", ctime(&timenow), getpid(), NG_VERSION);
+		char timebuf[32] = "";
+		ctime_r(&timenow, timebuf);
+		fprintf(file, "%.24s - %.6d - %s - ", timebuf, getpid(), NG_VERSION);
 		vfprintf(file, fmt, ap);
 		fclose(file);
 #if ( debug_announce == TRUE)
@@ -274,23 +276,40 @@ findfileextsub(const char *dir, char *filetypes, char *subdirs)
 }
 
 int
-check_dupefile(DIR *dir, char *fname)
+check_dupefile_ex(DIR *dir, const char *fname, int *has_bad)
 {
 	int			 found = 0;
-	static struct dirent	*dp;
+	struct dirent		*dp;
+	size_t			 fnlen = strlen(fname);
 
-        errno = 0;
+	if (has_bad)
+		*has_bad = 0;
+	errno = 0;
 
 	rewinddir(dir);
 	while ((dp = readdir(dir))) {
-		if (strcasecmp(dp->d_name, fname) == 0)
+		size_t dlen = strlen(dp->d_name);
+
+		if (dlen == fnlen && strcasecmp(dp->d_name, fname) == 0) {
 			found++;
+			if (!has_bad && found > 1)
+				break;
+		}
+		if (has_bad && !*has_bad && dlen > 4 && dp->d_name[dlen - 4] == '.' &&
+		    strcasecmp(dp->d_name + dlen - 4, ".bad") == 0)
+			*has_bad = 1;
 	}
 
-        if (errno)
-            d_log("zipscript-c: check_dupefile() - readdir(dir) returned an error: %s\n", strerror(errno));
+	if (errno)
+		d_log("zipscript-c: check_dupefile() - readdir(dir) returned an error: %s\n", strerror(errno));
 
 	return (found - 1);
+}
+
+int
+check_dupefile(DIR *dir, char *fname)
+{
+	return check_dupefile_ex(dir, fname, NULL);
 }
 
 
@@ -471,33 +490,63 @@ space_to_dot(char *s)
  * Last modified by: psxc
  *         Revision: r1221
  */
-void 
+void
+unlink_missing_ex(char *s, int check_bad)
+{
+	char		missing[NAMEMAX + 8], bad[NAMEMAX + 4];
+	int		need_missing, need_bad = 0;
+
+	snprintf(missing, sizeof(missing), "%s-missing", s);
+	need_missing = (unlink(missing) != 0);
+#if (sfv_cleanup_lowercase)
+	if (need_missing) {
+		strtolower(missing);
+		need_missing = (unlink(missing) != 0);
+	}
+#endif
+
+	if (check_bad) {
+		snprintf(bad, sizeof(bad), "%s.bad", s);
+		need_bad = (unlink(bad) != 0);
+#if (sfv_cleanup_lowercase)
+		if (need_bad) {
+			strtolower(bad);
+			need_bad = (unlink(bad) != 0);
+		}
+#endif
+	}
+
+#if (sfv_lenient || sfv_cleanup_lowercase)
+	if (need_missing || need_bad) {
+		DIR		*dir = opendir(".");
+		struct dirent	*dp;
+		size_t		mlen = strlen(missing);
+		size_t		blen = need_bad ? strlen(bad) : 0;
+
+		while (dir && (need_missing || need_bad) && (dp = readdir(dir))) {
+			size_t dlen = strlen(dp->d_name);
+
+			if (need_missing && dlen == mlen && lenient_compare(dp->d_name, missing)) {
+				unlink(dp->d_name);
+				need_missing = 0;
+			} else if (need_bad && dlen == blen && lenient_compare(dp->d_name, bad)) {
+				unlink(dp->d_name);
+				need_bad = 0;
+			}
+		}
+		if (dir)
+			closedir(dir);
+	}
+#else
+	(void)need_missing;
+	(void)need_bad;
+#endif
+}
+
+void
 unlink_missing(char *s)
 {
-	char		t[NAME_MAX];
-	char		*match;
-	DIR		*dir;
-
-	snprintf(t, NAME_MAX, "%s-missing", s);
-	unlink(t);
-#if (sfv_cleanup_lowercase)
-	strtolower(t);
-	unlink(t);
-#endif
-	dir = opendir(".");
-	if ((match = findfile(dir, t)))
-		unlink(match);
-
-	snprintf(t, NAME_MAX, "%s.bad", s);
-	unlink(t);
-#if (sfv_cleanup_lowercase)
-	strtolower(t);
-	unlink(t);
-#endif
-	if ((match = findfile(dir, t)))
-		unlink(match);
-	if (dir)
-		closedir(dir);
+	unlink_missing_ex(s, 1);
 }
 
 /*
@@ -566,6 +615,10 @@ buffer_progress_bar(struct VARS *raceI)
 void 
 move_progress_bar(unsigned char delete, struct VARS *raceI, struct USERINFO **userI, struct GROUPINFO **groupI)
 {
+#if ( status_bar_type == BAR_OFF )
+	if (!delete)
+		return;
+#endif
 	char           *bar;
 	char	       *delbar = 0, regbuf[100];
 	int		m = 0, regret;
@@ -574,6 +627,9 @@ move_progress_bar(unsigned char delete, struct VARS *raceI, struct USERINFO **us
 
 	DIR		*dir;
 	struct dirent *dp;
+
+	if (!delete && !raceI->total.files)
+		return;
 
 	if (raceI->misc.release_type == RTYPE_AUDIO) {
 		d_log("move_progress_bar: del_progressmeter_audio: %s\n", del_progressmeter_audio);
@@ -589,7 +645,13 @@ move_progress_bar(unsigned char delete, struct VARS *raceI, struct USERINFO **us
 
 			if (delete) {
 				while ((dp = readdir(dir))) {
-					if ((int)strlen(dp->d_name) && regexec(&preg, dp->d_name, 1, pmatch, 0) == 0) {
+					if (dp->d_name[0] == '.' && (dp->d_name[1] == '\0' || (dp->d_name[1] == '.' && dp->d_name[2] == '\0')))
+						continue;
+#if ( status_bar_type == BAR_DIR ) && defined(_DIRENT_HAVE_D_TYPE)
+					if (dp->d_type != DT_DIR && dp->d_type != DT_UNKNOWN)
+						continue;
+#endif
+					if (dp->d_name[0] && regexec(&preg, dp->d_name, 1, pmatch, 0) == 0) {
 						d_log("move_progress_bar: Found progress bar, removing\n");
 						remove(dp->d_name);
 						*dp->d_name = 0;
@@ -599,18 +661,18 @@ move_progress_bar(unsigned char delete, struct VARS *raceI, struct USERINFO **us
 				if (!m)
 					d_log("move_progress_bar: Progress bar could not be deleted, not found!\n");
 			} else {
-				if (!raceI->total.files) {
-					closedir(dir);
-					regfree(&preg);
-					return;
-				}
-
 				if (raceI->misc.release_type == RTYPE_AUDIO)
 					bar = convert(raceI, userI, groupI, progressmeter_audio);
 				else
 					bar = convert(raceI, userI, groupI, progressmeter);
 				while ((dp = readdir(dir))) {
-					if ((int)strlen(dp->d_name) && regexec(&preg, dp->d_name, 1, pmatch, 0) == 0) {
+					if (dp->d_name[0] == '.' && (dp->d_name[1] == '\0' || (dp->d_name[1] == '.' && dp->d_name[2] == '\0')))
+						continue;
+#if ( status_bar_type == BAR_DIR ) && defined(_DIRENT_HAVE_D_TYPE)
+					if (dp->d_type != DT_DIR && dp->d_type != DT_UNKNOWN)
+						continue;
+#endif
+					if (dp->d_name[0] && regexec(&preg, dp->d_name, 1, pmatch, 0) == 0) {
 						if (!m) {
 							d_log("move_progress_bar: Found progress bar, renaming.\n");
 							rename(dp->d_name, bar);
@@ -704,7 +766,16 @@ check_nocase_linkname(char *dirname, char *linkname)
 {
 	DIR		*dir;
 	struct dirent 	*dp;
-	int		namelength = strlen(linkname);
+	struct stat	 st;
+	char		 probe[PATH_MAX];
+	int		 namelength = strlen(linkname);
+
+	/* O(1) fast path: exact-case target directory already exists */
+	if (snprintf(probe, sizeof(probe), "%s/%s", dirname, linkname) < (int)sizeof(probe) &&
+	    lstat(probe, &st) == 0) {
+		d_log("check_nocase_linkname: exact-case hit: %s\n", linkname);
+		return linkname;
+	}
 
 	if ((dir = opendir(dirname)) == NULL) {
 		d_log("check_nocase_linkname: failed to open %s\n", dirname);
@@ -1132,12 +1203,43 @@ createlink(char *factor1, char *factor2, char *source, char *ltarget)
 /* an sfv is a short text file; readsfv_ffile() refuses anything larger */
 #define MAX_SFV_SIZE	(16 * 1024 * 1024)
 
+static unsigned int
+zs_fnv1a(const char *s)
+{
+	unsigned int h = 2166136261u;
+	while (*s) {
+		h ^= (unsigned char)*s++;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static char *
+zs_lenient_key(char *key, size_t size, const char *name)
+{
+#if (sfv_lenient)
+	char *p;
+#endif
+	strlcpy(key, name, size);
+#if (sfv_cleanup_lowercase)
+	strtolower(key);
+#endif
+#if (sfv_lenient)
+	for (p = key; (p = strpbrk(p, " ,.-_")); p++)
+		*p = '*';
+#endif
+	return key;
+}
+
 void 
 readsfv_ffile(struct VARS *raceI)
 {
 	int		fd, line_start = 0, index_start,
 			ext_start, n, len;
 	char		*buf = NULL, *fname;
+	char		**slots = NULL, key[NAMEMAX + 8];
+	size_t		cap = 0, slen = 0, si;
+	int		indexed = 0;
 
 	DIR		*dir;
 
@@ -1160,6 +1262,51 @@ readsfv_ffile(struct VARS *raceI)
 	close(fd);
 
 	dir = opendir(".");
+	if (dir) {
+		struct dirent *dp;
+		indexed = 1;
+		while ((dp = readdir(dir))) {
+			size_t idx, mask;
+			char *kcopy;
+			zs_lenient_key(key, sizeof(key), dp->d_name);
+			if (slen * 2 >= cap) {
+				size_t new_cap = cap ? cap * 2 : 64;
+				char **ns = calloc(new_cap, sizeof(*ns));
+				if (!ns) {
+					indexed = 0;
+					break;
+				}
+				mask = new_cap - 1;
+				for (si = 0; si < cap; si++) {
+					if (slots[si]) {
+						idx = (size_t)zs_fnv1a(slots[si]) & mask;
+						while (ns[idx])
+							idx = (idx + 1) & mask;
+						ns[idx] = slots[si];
+					}
+				}
+				free(slots);
+				slots = ns;
+				cap = new_cap;
+			}
+			mask = cap - 1;
+			idx = (size_t)zs_fnv1a(key) & mask;
+			while (slots[idx]) {
+				if (!strcmp(slots[idx], key))
+					break;
+				idx = (idx + 1) & mask;
+			}
+			if (!slots[idx]) {
+				kcopy = strdup(key);
+				if (!kcopy) {
+					indexed = 0;
+					break;
+				}
+				slots[idx] = kcopy;
+				slen++;
+			}
+		}
+	}
 
 	for (n = 0; n <= len; n++) {
 		if (buf[n] == '\n' || n == len) {
@@ -1184,8 +1331,21 @@ readsfv_ffile(struct VARS *raceI)
 					index_start++;
 					raceI->total.files++;
 					if (!strcomp(ignored_types, fname + ext_start) || !strcomp("nfo", fname + ext_start)) {
-//					if (!strcomp(ignored_types, fname + ext_start) && !(strcomp(allowed_types, fname + ext_start) && matchpath(allowed_types_exemption_dirs, raceI->misc.current_path))) {
-						if (findfile(dir, fname)) {
+						int found = 0;
+						if (indexed && cap) {
+							size_t mask = cap - 1;
+							size_t idx = (size_t)zs_fnv1a(zs_lenient_key(key, sizeof(key), fname)) & mask;
+							while (slots[idx]) {
+								if (!strcmp(slots[idx], key)) {
+									found = 1;
+									break;
+								}
+								idx = (idx + 1) & mask;
+							}
+						} else if (dir) {
+							found = (findfile(dir, fname) != NULL);
+						}
+						if (found) {
 							raceI->total.files_missing--;
 						}
 					}
@@ -1199,6 +1359,9 @@ readsfv_ffile(struct VARS *raceI)
 		d_log("readsfv_ffile: GAKK! raceI->total.files_missing < 0\n");
 		raceI->total.files_missing = 0;
 	}
+	for (si = 0; si < cap; si++)
+		free(slots[si]);
+	free(slots);
 	ng_free(buf);
 	if (dir)
 		closedir(dir);
@@ -1438,13 +1601,13 @@ buffer_groups(char *groupfile, int setfree)
 		return 0;
 	}
 
-	f = open(groupfile, O_NONBLOCK);
+	f = open(groupfile, O_RDONLY | O_NONBLOCK);
 	if (f == -1) {
 	    d_log("buffer_groups: open(%s) failed: %s\n", groupfile, strerror(errno));
 	    return 0;
 	}
 
-	if (fstat(f, &fileinfo) == -1) {
+	if (fstat(f, &fileinfo) == -1 || fileinfo.st_size <= 0) {
 	    d_log("buffer_groups: fstat(%s) failed: %s\n", groupfile, strerror(errno));
 	    close(f);
 	    return 0;
@@ -1452,7 +1615,7 @@ buffer_groups(char *groupfile, int setfree)
 	f_buf = ng_realloc2(f_buf, fileinfo.st_size, 1, 1, 1);
 
 	f_buf_len = read(f, f_buf, fileinfo.st_size);
-	if (f_buf_len == -1) {
+	if (f_buf_len <= 0) {
 	    d_log("buffer_groups: read(%s) failed: %s\n", groupfile, strerror(errno));
 	    ng_free(f_buf);
 	    close(f);
@@ -1462,29 +1625,35 @@ buffer_groups(char *groupfile, int setfree)
 	for (n = 0; n < f_buf_len; n++)
 		if (f_buf[n] == '\n')
 			GROUPS++;
+	if (GROUPS <= 0) {
+		close(f);
+		ng_free(f_buf);
+		return 0;
+	}
 	group = ng_realloc2(group, GROUPS * sizeof(struct GROUP *), 1, 1, 1);
 
 	for (n = 0; n < f_buf_len; n++) {
-		if (f_buf[n] == '\n' || n == f_buf_len) {
+		if (f_buf[n] == '\n') {
 			f_buf[n] = 0;
 			m = l_start;
-			while (f_buf[m] != ':' && m < n)
+			while (m < n && f_buf[m] != ':')
 				m++;
 			if (m != l_start) {
 				f_buf[m] = 0;
 				g_name = f_buf + l_start;
 				g_n_size = m - l_start;
 				m = n;
-				while (f_buf[m] != ':' && m > l_start)
+				while (m > l_start && f_buf[m] != ':')
 					m--;
 				f_buf[m] = 0;
-				while (f_buf[m] != ':' && m > l_start)
+				while (m > l_start && f_buf[m] != ':')
 					m--;
-				if (m != n) {
+				if (m != n && num_groups < GROUPS) {
 					g_id = strtol(f_buf + m + 1, NULL, 10);
 					group[num_groups] = ng_realloc2(group[num_groups], sizeof(struct GROUP), 1, 1, 1);
 					group[num_groups]->name = ng_realloc2(group[num_groups]->name, g_n_size + 1, 1, 1, 1);
-					strcpy(group[num_groups]->name, g_name);
+					memcpy(group[num_groups]->name, g_name, g_n_size);
+					group[num_groups]->name[g_n_size] = '\0';
 					group[num_groups]->id = g_id;
 					num_groups++;
 				}
@@ -1518,13 +1687,13 @@ buffer_users(char *passwdfile, int setfree)
 		return 0;
 	}
 
-	f = open(passwdfile, O_NONBLOCK);
+	f = open(passwdfile, O_RDONLY | O_NONBLOCK);
 	if (f == -1) {
 	    d_log("buffer_users: open(%s) failed: %s\n", passwdfile, strerror(errno));
 	    return 0;
 	}
 
-	if (fstat(f, &fileinfo) == -1) {
+	if (fstat(f, &fileinfo) == -1 || fileinfo.st_size <= 0) {
 	    d_log("buffer_users: fstat(%s) failed: %s\n", passwdfile, strerror(errno));
 	    close(f);
 	    return 0;
@@ -1532,7 +1701,7 @@ buffer_users(char *passwdfile, int setfree)
 	f_buf = ng_realloc2(f_buf, fileinfo.st_size, 1, 1, 1);
 
 	f_buf_len = read(f, f_buf, fileinfo.st_size);
-	if (f_buf_len == -1) {
+	if (f_buf_len <= 0) {
 	    d_log("buffer_users: read(%s) failed: %s\n", passwdfile, strerror(errno));
 	    ng_free(f_buf);
 	    close(f);
@@ -1542,13 +1711,18 @@ buffer_users(char *passwdfile, int setfree)
 	for (n = 0; n < f_buf_len; n++)
 		if (f_buf[n] == '\n')
 			USERS++;
+	if (USERS <= 0) {
+		close(f);
+		ng_free(f_buf);
+		return 0;
+	}
 	user = ng_realloc2(user, USERS * sizeof(struct USER *), 1, 1, 1);
 
 	for (n = 0; n < f_buf_len; n++) {
-		if (f_buf[n] == '\n' || n == f_buf_len) {
+		if (f_buf[n] == '\n') {
 			f_buf[n] = 0;
 			m = l_start;
-			while (f_buf[m] != ':' && m < n)
+			while (m < n && f_buf[m] != ':')
 				m++;
 			if (m != l_start) {
 				f_buf[m] = 0;
@@ -1556,17 +1730,18 @@ buffer_users(char *passwdfile, int setfree)
 				u_n_size = m - l_start;
 				m = n;
 				for (l = 0; l < 4; l++) {
-					while (f_buf[m] != ':' && m > l_start)
+					while (m > l_start && f_buf[m] != ':')
 						m--;
 					f_buf[m] = 0;
 				}
-				while (f_buf[m] != ':' && m > l_start)
+				while (m > l_start && f_buf[m] != ':')
 					m--;
-				if (m != n) {
+				if (m != n && num_users < USERS) {
 					u_id = strtol(f_buf + m + 1, NULL, 10);
 					user[num_users] = ng_realloc2(user[num_users], sizeof(struct USER), 1, 1, 1);
-					user[num_users]->name = ng_realloc2(user[num_users], u_n_size + 1, 1, 1, 1);
-					strcpy(user[num_users]->name, u_name);
+					user[num_users]->name = ng_realloc2(user[num_users]->name, u_n_size + 1, 1, 1, 1);
+					memcpy(user[num_users]->name, u_name, u_n_size);
+					user[num_users]->name[u_n_size] = '\0';
 					user[num_users]->id = u_id;
 					num_users++;
 				}
@@ -1647,13 +1822,13 @@ void
 writelog(GLOBAL *g, char *msg, char *status)
 {
 	FILE           *glfile;
-	char           *date;
+	char		date[32] = "";
 	char           *line, *newline;
 	time_t		timenow;
 
 	if (g->v.misc.write_log == TRUE && !matchpath(group_dirs, g->l.path)) {
 		timenow = time(NULL);
-		date = ctime(&timenow);
+		ctime_r(&timenow, date);
 		if (!(glfile = fopen(log, "a+"))) {
 			d_log("writelog: fopen(%s): %s\n", log, strerror(errno));
 			return;
@@ -1693,6 +1868,62 @@ buffer_paths(GLOBAL *g, char path[2][PATH_MAX], int *k, int len)
 			n++;
 		}
 	}
+}
+
+int
+has_nfo_indicator(GLOBAL *g)
+{
+	int		k = 2;
+	char		path[2][PATH_MAX];
+	char		*ind;
+
+	if (!g->l.nfo_incomplete)
+		return 0;
+	buffer_paths(g, path, &k, ((int)strlen(g->l.path) - 1));
+
+	if (matchpath(incomplete_generic1_path, g->l.path))
+		ind = incomplete(incomplete_generic1_nfo_indicator, path, &g->v, INCOMPLETE_NFO);
+	else if (matchpath(incomplete_generic2_path, g->l.path))
+		ind = incomplete(incomplete_generic2_nfo_indicator, path, &g->v, INCOMPLETE_NFO);
+	else
+		ind = incomplete(incomplete_nfo_indicator, path, &g->v, INCOMPLETE_NFO);
+	if (ind && fileexists(ind))
+		return 1;
+	if (matchpath(incomplete_generic1_path, g->l.path))
+		ind = incomplete(incomplete_generic1_base_nfo_indicator, path, &g->v, INCOMPLETE_NFO);
+	else if (matchpath(incomplete_generic2_path, g->l.path))
+		ind = incomplete(incomplete_generic2_base_nfo_indicator, path, &g->v, INCOMPLETE_NFO);
+	else
+		ind = incomplete(incomplete_base_nfo_indicator, path, &g->v, INCOMPLETE_NFO);
+	return (ind && fileexists(ind)) ? 1 : 0;
+}
+
+int
+has_sample_indicator(GLOBAL *g)
+{
+	int		k = 2;
+	char		path[2][PATH_MAX];
+	char		*ind;
+
+	if (!g->l.sample_incomplete)
+		return 0;
+	buffer_paths(g, path, &k, ((int)strlen(g->l.path) - 1));
+
+	if (matchpath(incomplete_generic1_path, g->l.path))
+		ind = incomplete(incomplete_generic1_sample_indicator, path, &g->v, INCOMPLETE_SAMPLE);
+	else if (matchpath(incomplete_generic2_path, g->l.path))
+		ind = incomplete(incomplete_generic2_sample_indicator, path, &g->v, INCOMPLETE_SAMPLE);
+	else
+		ind = incomplete(incomplete_sample_indicator, path, &g->v, INCOMPLETE_SAMPLE);
+	if (ind && fileexists(ind))
+		return 1;
+	if (matchpath(incomplete_generic1_path, g->l.path))
+		ind = incomplete(incomplete_generic1_base_sample_indicator, path, &g->v, INCOMPLETE_SAMPLE);
+	else if (matchpath(incomplete_generic2_path, g->l.path))
+		ind = incomplete(incomplete_generic2_base_sample_indicator, path, &g->v, INCOMPLETE_SAMPLE);
+	else
+		ind = incomplete(incomplete_base_sample_indicator, path, &g->v, INCOMPLETE_SAMPLE);
+	return (ind && fileexists(ind)) ? 1 : 0;
 }
 
 void 
@@ -2026,7 +2257,7 @@ int make_sfv(char *reldir) {
 		d_log("make_sfv: Failed to open current dir: %s\n", strerror(errno));
 		return 1;
 	}
-	if ((fd = open("pzs-ng.sfv", O_WRONLY|O_CREAT|O_TRUNC, 0666)) == -1) {
+	if ((fd = open("pzs-ng.sfv", O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW, 0666)) == -1) {
 		d_log("make_sfv: Failed to create pzs-ng.sfv: %s\n", strerror(errno));
 		(void)closedir(dirp);
 		return 1;
@@ -2156,41 +2387,138 @@ chmod_each(const char *list, mode_t mode)
     return fail;
 }
 
+struct banned_entry {
+	char	*pat;
+	size_t	len;
+	int	is_glob;
+};
+
+static struct banned_entry	*banned_cache = NULL;
+static size_t			 banned_cache_len = 0;
+static size_t			 banned_cache_cap = 0;
+static int			 banned_cache_loaded = 0;
+static int			 banned_cache_atexit = 0;
+static dev_t			 banned_cache_dev = 0;
+static ino_t			 banned_cache_ino = 0;
+static off_t			 banned_cache_size = 0;
+static time_t			 banned_cache_mtime = 0;
+
+static void
+free_banned_cache(void)
+{
+	size_t i;
+
+	for (i = 0; i < banned_cache_len; i++)
+		free(banned_cache[i].pat);
+	free(banned_cache);
+	banned_cache = NULL;
+	banned_cache_len = 0;
+	banned_cache_cap = 0;
+	banned_cache_loaded = 0;
+}
+
+static int
+load_banned_cache(void)
+{
+	int		fd;
+	struct stat	st;
+	FILE		*fp;
+	char		buf[500];
+
+	if (stat(banned_filelist, &st) == -1) {
+		d_log("filebanned_match: failed to stat banned_filelist (%s): %s\n", banned_filelist, strerror(errno));
+		free_banned_cache();
+		return 0;
+	}
+	if (banned_cache_loaded &&
+	    st.st_dev == banned_cache_dev && st.st_ino == banned_cache_ino &&
+	    st.st_size == banned_cache_size && st.st_mtime == banned_cache_mtime)
+		return 1;
+
+	free_banned_cache();
+	if ((fd = open(banned_filelist, O_RDONLY)) == -1) {
+		d_log("filebanned_match: failed to open banned_filelist - open(%s): %s\n", banned_filelist, strerror(errno));
+		return 0;
+	}
+	if ((fp = fdopen(fd, "r")) == NULL) {
+		d_log("filebanned_match: failed to open banned_filelist - fdopen(%s): %s\n", banned_filelist, strerror(errno));
+		close(fd);
+		return 0;
+	}
+	if (!banned_cache_atexit) {
+		atexit(free_banned_cache);
+		banned_cache_atexit = 1;
+	}
+	while (fgets(buf, sizeof(buf), fp)) {
+		size_t plen;
+		char *copy;
+
+		buf[strcspn(buf, "\r\n")] = '\0';
+		if (*buf == '\0' || *buf == ' ' || *buf == '\t' || *buf == '#')
+			continue;
+		strtolower(buf);
+		plen = strlen(buf);
+		if (banned_cache_len == banned_cache_cap) {
+			size_t ncap = banned_cache_cap ? banned_cache_cap * 2 : 128;
+			struct banned_entry *ne = realloc(banned_cache, ncap * sizeof(*ne));
+			if (!ne) {
+				fclose(fp);
+				free_banned_cache();
+				return 0;
+			}
+			banned_cache = ne;
+			banned_cache_cap = ncap;
+		}
+		copy = strdup(buf);
+		if (!copy) {
+			fclose(fp);
+			free_banned_cache();
+			return 0;
+		}
+		banned_cache[banned_cache_len].pat = copy;
+		banned_cache[banned_cache_len].len = plen;
+		banned_cache[banned_cache_len].is_glob = (strpbrk(copy, "*?[\\") != NULL);
+		banned_cache_len++;
+	}
+	fclose(fp);
+	banned_cache_dev = st.st_dev;
+	banned_cache_ino = st.st_ino;
+	banned_cache_size = st.st_size;
+	banned_cache_mtime = st.st_mtime;
+	banned_cache_loaded = 1;
+	return 1;
+}
+
 int
 filebanned_match(const char *filename)
 {
-        int             fd;
-        char            buf[500];
-        FILE            *fname_fd;
-        char            fbuf[strlen(filename)+1];
-        int             matched = 0;
+	size_t	flen = strlen(filename), i;
+	char	*fbuf;
+	int	matched = 0;
 
-        strlcpy(fbuf, filename, sizeof(fbuf));
+	if (!load_banned_cache())
+		return 0;
+	fbuf = malloc(flen + 1);
+	if (!fbuf)
+		return 0;
+	memcpy(fbuf, filename, flen + 1);
+	strtolower(fbuf);
 
-        if ((fd = open(banned_filelist, O_RDONLY)) == -1) {
-                d_log("filebanned_match: failed to open banned_filelist - open(%s): %s\n", banned_filelist, strerror(errno));
-                return 0;
-        }
-        if ((fname_fd = fdopen(fd, "r")) == NULL) {
-                d_log("filebanned_match: failed to open banned_filelist - fdopen(%s): %s\n", banned_filelist, strerror(errno));
-                close(fd);
-                return 0;
-        }
-        strtolower(fbuf);
-        while ((fgets(buf, sizeof(buf), fname_fd))) {
-                buf[strcspn(buf, "\r\n")] = '\0';
-                if ( *buf == '\0' || *buf == ' ' || *buf == '\t' || *buf == '#' )
-                        continue;
-                strtolower(buf);
-                if (!fnmatch(buf, fbuf, 0)) {
-                        d_log("filebanned_match: found match: %s\n", fbuf);
-                        matched = 1;
-                        break;
-                }
-        }
-        /* single exit: fclose() releases the underlying fd too, on every path */
-        fclose(fname_fd);
-        return matched;
+	for (i = 0; i < banned_cache_len; i++) {
+		if (!banned_cache[i].is_glob) {
+			if (flen == banned_cache[i].len && memcmp(fbuf, banned_cache[i].pat, flen) == 0) {
+				d_log("filebanned_match: found match: %s\n", fbuf);
+				matched = 1;
+				break;
+			}
+		} else if (!fnmatch(banned_cache[i].pat, fbuf, 0)) {
+			d_log("filebanned_match: found match: %s\n", fbuf);
+			matched = 1;
+			break;
+		}
+	}
+	free(fbuf);
+	return matched;
 }
 
 

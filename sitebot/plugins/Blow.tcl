@@ -71,8 +71,12 @@ namespace eval ::ngBot::plugin::Blow {
 	## Note: All keys are stored in memory and are forgotten on
 	##       rehash/reset/etc.
 	##
-	## Enable key exchange. (1/true or 0/false)
-	variable keyx true
+	## Enable legacy FiSH DH1080 key exchange. (1/true or 0/false)
+	## Disabled by default: FiSH DH1080 uses a fixed 1080-bit group that is weak
+	## against modern attacks. Prefer pre-shared cbc: keys via blowkey/mainChan,
+	## and enable keyx (ideally restricted via keyxUsers) only if you need
+	## compatibility with legacy FiSH clients.
+	variable keyx false
 	##
 	## Restrict which users are allowed to key exchange with the bot.
 	## (Set to "" to disable)
@@ -217,8 +221,9 @@ namespace eval ::ngBot::plugin::Blow {
 		set key [${ns}::getKey $channel]
 		if {[string equal $key ""]} { return $topic }
 		
-		if {[IsTrue [${ns}::matchChan $channel]] && [string equal [lindex $topic 0] "+OK"]} {
-			set topic [decrypt $key [lindex $topic 1]]
+		set ltopic [split $topic]
+		if {[IsTrue [${ns}::matchChan $channel]] && [string equal [lindex $ltopic 0] "+OK"]} {
+			set topic [decrypt $key [lindex $ltopic 1]]
 		}
 		return $topic
 	}
@@ -229,27 +234,34 @@ namespace eval ::ngBot::plugin::Blow {
 	# Breaks input into parts
 	#
 	proc breakLine {line lineArr} {
-		variable ns
 		variable maxLength
-		variable splitChar
 		upvar $lineArr broken
-		#${ns}::Debug "line: $line"
+
+		array unset broken
 		set length [string length $line]
+		if {$length == 0 || $maxLength <= 0} {
+			set broken(0) $line
+			return True
+		}
 
 		set pos 0
-		## round UP
-		set runs [expr round([expr $length/$maxLength]+0.5)]
-		## length of each new line
-		set partSize [expr round([expr $length/$runs]+0.5)]
-		#${ns}::Debug "maxLength: $maxLength, length: $length, runs: $runs, partsize: $partSize"
-
-		for {set i 0} {$i<$runs} {incr i} {
-			## heavy stuff
-			set newPart [string range $line $pos [expr $pos + $partSize]]
-
-			set broken($i) [string range $line $pos [expr [string last " " $newPart]+$pos]]
-			set pos [string last " " [string range $line $pos [expr $pos + $partSize]]]; incr pos
-			#${ns}::Debug "$i: $runs :: $pos"
+		set i 0
+		while {$pos < $length} {
+			set rem [expr {$length - $pos}]
+			if {$rem <= $maxLength} {
+				set broken($i) [string range $line $pos end]
+				break
+			}
+			set chunk [string range $line $pos [expr {$pos + $maxLength}]]
+			set sp [string last " " $chunk]
+			if {$sp > 0} {
+				set broken($i) [string range $chunk 0 [expr {$sp - 1}]]
+				set pos [expr {$pos + $sp + 1}]
+			} else {
+				set broken($i) [string range $line $pos [expr {$pos + $maxLength - 1}]]
+				set pos [expr {$pos + $maxLength}]
+			}
+			incr i
 		}
 		return True
 	}
@@ -285,17 +297,32 @@ namespace eval ::ngBot::plugin::Blow {
 		variable blowkey
 		variable mainChan
 
-		set names [array names blowkey]
-		# Old configs had example blowkeys as blowkey("#chan1") etc, accommodate for this.
-		if {[set index [lsearch -regexp $names "(?i)^\"?[reEscape $target]\"?$"]] == -1} {
-			if {![string equal $mainChan ""] && [info exists blowkey($mainChan)] && ![IsTrue $keyx]} {
-				return $blowkey($mainChan)
-			}
-
-			return
+		set ltarget [string tolower [string trim $target "\""]]
+		if {[info exists blowkey($ltarget)]} {
+			return $blowkey($ltarget)
+		}
+		if {[info exists blowkey($target)]} {
+			return $blowkey($target)
 		}
 
-		return $blowkey([lindex $names $index])
+		# Fallback for legacy configs with mixed-case or quoted keys added after init.
+		foreach k [array names blowkey] {
+			if {[string equal [string tolower [string trim $k "\""]] $ltarget]} {
+				return $blowkey($k)
+			}
+		}
+
+		if {![string equal $mainChan ""] && ![IsTrue $keyx]} {
+			if {[info exists blowkey($mainChan)]} {
+				return $blowkey($mainChan)
+			}
+			set lmain [string tolower [string trim $mainChan "\""]]
+			if {[info exists blowkey($lmain)]} {
+				return $blowkey($lmain)
+			}
+		}
+
+		return
 	}
 
 	####
@@ -306,8 +333,15 @@ namespace eval ::ngBot::plugin::Blow {
 	proc matchChan {target} {
 		variable blowkey
 
-		# Old configs had example blowkeys as blowkey("#chan1") etc, accommodate for this.
-		if {[lsearch -regexp [array names blowkey] "(?i)^\"?[reEscape $target]\"?$"] != -1} { return 1 }
+		set ltarget [string tolower [string trim $target "\""]]
+		if {[info exists blowkey($ltarget)] || [info exists blowkey($target)]} {
+			return 1
+		}
+		foreach k [array names blowkey] {
+			if {[string equal [string tolower [string trim $k "\""]] $ltarget]} {
+				return 1
+			}
+		}
 
 		return 0
 	}
@@ -342,6 +376,16 @@ namespace eval ::ngBot::plugin::Blow {
 
 		if {[info exists topicUsers]} {
 			if {[regexp -- {^([*]|)$} $topicUsers]} { return 1 }
+		}
+
+		return 0
+	}
+
+	proc is_keyxusers {} {
+		variable keyxUsers
+
+		if {[info exists keyxUsers]} {
+			if {[regexp -- {^([*]|)$} $keyxUsers]} { return 1 }
 		}
 
 		return 0
@@ -504,7 +548,7 @@ namespace eval ::ngBot::plugin::Blow {
 			return
 		}
 
-		if {![is_trustedusers]} {
+		if {![${ns}::is_keyxusers]} {
 			set ftp_user [${ns}::GetFtpUser $nick]
 
 			if {![${ns}::GetInfo $ftp_user ftp_group ftp_flags]} {
@@ -708,9 +752,17 @@ namespace eval ::ngBot::plugin::Blow {
 		variable ns
 		variable np
 		variable topicUsers
+		variable ${np}::disable
+		variable ${np}::redirect
 		if {[string equal $text ""] } {
+			if {[info exists disable(GETTOPIC)] && $disable(GETTOPIC) == 1} { return }
 			set topic [${ns}::GetTopic $channel]
-			${np}::sndall GETTOPIC DEFAULT [${np}::ng_format "GETTOPIC" "DEFAULT" [list $topic]]
+			set msg [${np}::ng_format "GETTOPIC" "DEFAULT" [list $topic]]
+			if {[info exists redirect(GETTOPIC)] && ![string equal $redirect(GETTOPIC) ""]} {
+				${np}::sndall GETTOPIC DEFAULT $msg
+			} else {
+				${np}::sndone $channel $msg
+			}
 		} else {
 			if {[${ns}::is_topicusers]} {
 				if {[IsTrue [${ns}::SetTopic $channel "$text"]]} {
@@ -804,41 +856,52 @@ namespace eval ::ngBot::plugin::Blow {
 		}
 
 		set tmp [split [decrypt $key $text]]
+		set firstword [lindex $tmp 0]
+		set fulltext [join $tmp]
 		# From the eggdrop server help: "exclusive-binds:
 		#   This setting configures PUBM and MSGM binds to be exclusive of PUB and MSG binds."
 		set mExecuted 0
 		##${ns}::Debug "received encrypted message: $tmp"
 		foreach bindtype $bind {
+			set ismask [expr {[string equal $bindtype "pubm"] || [string equal $bindtype "msgm"]}]
+			if {!$ismask && $mExecuted} {
+				continue
+			}
 			foreach item [binds $bindtype] {
-				if {[string equal [lindex $item 2] "+OK"]} {
+				set lastbind [lindex $item 2]
+				if {[string equal $lastbind "+OK"]} {
+					continue
+				}
+				if {!$ismask && ![string equal $lastbind $firstword]} {
 					continue
 				}
 				if {![string equal [lindex $item 1] "-|-"] && ![matchattr $handle [lindex $item 1] $target]} {
 					continue
 				}
-				set blowEncryptedMessage 1
-				set lastbind [lindex $item 2]
 				set targchan "*"
-				if {[string equal "$bindtype" "pubm"]} {
-					set targchan [lindex "$lastbind" 0]
-					if {[string equal "$targchan" "%"]} {
+				if {[string equal $bindtype "pubm"]} {
+					set targchan [lindex $lastbind 0]
+					if {[string equal $targchan "%"]} {
 						set targchan "*"
 					}
-					set lastbind [lrange "$lastbind" 1 end]
+					set lastbind [lrange $lastbind 1 end]
 				}
 				## execute bound proc
-				if {[string match "$targchan" "$target"]} {
-					if {([string equal "$bindtype" "pubm"] || [string equal "$bindtype" "msgm"])&&
-					    [regexp "[string map {\\* .* \\? . \\% \\S* \\~ \\s+} "[reEscape "[join $lastbind]"]"]" "[join $tmp]"]} {
+				if {[string match $targchan $target]} {
+					if {$ismask &&
+					    [regexp "[string map {\\* .* \\? . \\% \\S* \\~ \\s+} "[reEscape "[join $lastbind]"]"]" $fulltext]} {
+						set blowEncryptedMessage 1
 						if {[info exists exclusive-binds] && ${::exclusive-binds}} {
 							set mExecuted 1
 						}
 						if {$ispub} {
-							eval [lindex $item 4] \$nick \$uhost \$handle \$target {[join $tmp]}
+							eval [lindex $item 4] \$nick \$uhost \$handle \$target {$fulltext}
 						} else {
-							eval [lindex $item 4] \$nick \$uhost \$handle {[join $tmp]}
+							eval [lindex $item 4] \$nick \$uhost \$handle {$fulltext}
 						}
-					} elseif {!$mExecuted && [string equal "$lastbind" [lindex $tmp 0]]} {
+						unset -nocomplain blowEncryptedMessage
+					} elseif {!$ismask && !$mExecuted} {
+						set blowEncryptedMessage 1
 						# Use "eval" to expand the callback script, for example:
 						# bind pub -|- !something [list PubCommand MyEvent]
 						# proc PubCommand {event nick uhost handle chan text} {...}
@@ -847,9 +910,9 @@ namespace eval ::ngBot::plugin::Blow {
 						} else {
 							eval [lindex $item 4] \$nick \$uhost \$handle {[join [lrange $tmp 1 end]]}
 						}
+						unset -nocomplain blowEncryptedMessage
 					}
 				}
-				unset blowEncryptedMessage
 			}
 		}
 	}
@@ -863,6 +926,7 @@ namespace eval ::ngBot::plugin::Blow {
 		variable ns
 		variable np
 		variable keyx
+		variable blowkey
 		variable trustedUsers
 		variable allowUnencrypted
 		variable keyxAllowUnencrypted
@@ -878,27 +942,36 @@ namespace eval ::ngBot::plugin::Blow {
 			return 0;
 		}
 
-		if { [IsTrue $allowUnencrypted] || [string match ":+OK *" [string range $text [string first : $text] end]] } {
-			if {![${ns}::is_trustedusers]} {
-				if {[catch {set ftpUser [${ns}::GetFtpUser $nick]} error]} {
-					${ns}::Debug "Error while grabbing \$ftpuser by nick $nick, ftpUser: $ftpUser, error: $error"
-				}
-				if {[${ns}::GetInfo $ftpUser ftpGroup ftpFlags]} {
-					if {[${np}::rightscheck $trustedUsers $ftpUser $ftpGroup $ftpFlags]} { 
-						return 0
-					}
+		if {![${ns}::is_trustedusers]} {
+			set ftpUser ""
+			if {[catch {set ftpUser [${ns}::GetFtpUser $nick]} error] || [string equal $ftpUser ""]} {
+				${ns}::Debug "Error while grabbing \$ftpuser by nick $nick, error: $error"
+				return 1
+			}
+			if {[${ns}::GetInfo $ftpUser ftpGroup ftpFlags]} {
+				if {![${np}::rightscheck $trustedUsers $ftpUser $ftpGroup $ftpFlags]} {
 					${ns}::Debug "Rightscheck failed, user: $ftpUser, data: [lindex [split $text ":"] 1]"
 					return 1
 				}
+			} else {
 				${ns}::Debug "GetInfo failed, user: $ftpUser"
 				return 1
 			}
+		}
+
+		if { [IsTrue $allowUnencrypted] || [string match ":+OK *" [string range $text [string first : $text] end]] } {
+			return 0
 		} else {
 			# If we received an unencrypted private message and its target isn't a
 			# channel, evaluate it. The output commands will deal with the
 			# key exchange initiation and encryption.
 			if {[IsTrue $keyx] && [regexp -- {^[^&#]} $target] && [IsTrue $keyxAllowUnencrypted]} {
-				catch {unset blowkey($target)}
+				set lnick [string tolower $nick]
+				foreach k [array names blowkey] {
+					if {[string tolower $k] eq $lnick} {
+						unset blowkey($k)
+					}
+				}
 
 				return 0
 			}
@@ -936,6 +1009,11 @@ namespace eval ::ngBot::plugin::Blow {
 					"GROUP" {set group [lindex $line 1]}
 				}
 			}
+			## SITE DELUSER adds flag 6 without clearing groups/other flags.
+			if {[string first "6" $flags] != -1} {
+				${ns}::Debug "Rejecting deleted user \"$ftpUser\" (flag 6)."
+				return 0
+			}
 			return 1
 		} else {
 			${ns}::Error "Unable to open user file for \"$ftpUser\" ($error)."
@@ -952,18 +1030,22 @@ namespace eval ::ngBot::plugin::Blow {
 		variable allowUnencrypted
 
 		# Only allow valid procs to be called.
-		if {[lsearch -regexp [list "quick" "serv" "help"] "(?i)^$type$"] == -1} { return }
+		switch -nocase -- $type {
+			quick - serv - help {}
+			default { return }
+		}
 
 		set ltext [split $text]
 		set target [lindex $ltext 1]
 		set ltarget [string tolower $target]
 		set key [${ns}::getKey $target]
+		set encThis [IsTrue [${ns}::encryptThis $text]]
 
 		# Key exchange is turned on, message is not being sent to a channel,
 		# we're supposed to encrypt this type of message and there isnt
 		# already a key for this target.
-		if {[IsTrue $keyx] && [regexp -- {^[^&#]} $target] && \
-			[IsTrue [${ns}::encryptThis $text]] && ![IsTrue [${ns}::matchChan $target]]} {
+		if {[IsTrue $keyx] && $encThis && [string length $target] > 0 && \
+			[string index $target 0] ne "#" && [string index $target 0] ne "&" && [string equal $key ""]} {
 			 # Initiate if we haven't already.
 			if {![info exists blowinit($ltarget)]} {
 				# Will set blowinit($ltarget)
@@ -971,7 +1053,7 @@ namespace eval ::ngBot::plugin::Blow {
 			}
 		}
 
-		if {[IsTrue [${ns}::encryptThis $text]] && (![string equal $key ""] || [info exists blowinit($ltarget)])} {
+		if {$encThis} {
 			if {![string equal $key ""] || [info exists blowinit($ltarget)]} {
 				## we have to encrypt this
 				set command [lindex $ltext 0]
@@ -986,8 +1068,8 @@ namespace eval ::ngBot::plugin::Blow {
 				if {[string length $message] > $maxLength} {
 					## start splitting
 					${ns}::breakLine $message lineArr
-					foreach {{} msg} [array get lineArr] {
-						${ns}::put_encrypted $target $type $command $msg $key $option
+					for {set i 0} {[info exists lineArr($i)]} {incr i} {
+						${ns}::put_encrypted $target $type $command $lineArr($i) $key $option
 					}
 				} else {
 					## message is short enough to fit on one line
@@ -1042,6 +1124,15 @@ namespace eval ::ngBot::plugin::Blow {
 		return 1
 	}
 
+	proc keyx_quit {nick uhost handle chan {text ""}} {
+		variable blowkey
+		variable keyxstyle
+		variable blowinit
+
+		set lnick [string tolower $nick]
+		unset -nocomplain blowkey($lnick) blowkey($nick) keyxstyle($lnick) blowinit($lnick)
+	}
+
 	####
 	# Blow::Init
 	#
@@ -1051,6 +1142,8 @@ namespace eval ::ngBot::plugin::Blow {
 		variable ns
 		variable np
 		variable keyx
+		variable blowkey
+		variable mainChan
 		variable blowso
 		variable fishpy
 		variable events
@@ -1066,7 +1159,7 @@ namespace eval ::ngBot::plugin::Blow {
 		variable ${np}::msgtypes
 		variable ${np}::precommand
 
-		if {![${ns}::is_trustedusers] || ![${ns}::is_topicusers]} {
+		if {![${ns}::is_trustedusers] || ![${ns}::is_topicusers] || ![${ns}::is_keyxusers]} {
 			if {![namespace exists [namespace parent]::NickDb]} {
 				${ns}::Error "Unable to find NickDb plugin."
 				return -code -1
@@ -1122,6 +1215,18 @@ namespace eval ::ngBot::plugin::Blow {
 			lappend msgtypes(DEFAULT) "$event"
 		}
 
+		## Normalize legacy blowkey("#chan") / mixed-case keys for O(1) lookup.
+		foreach k [array names blowkey] {
+			set lk [string tolower [string trim $k "\""]]
+			if {$k ne $lk} {
+				set blowkey($lk) $blowkey($k)
+				unset blowkey($k)
+			}
+		}
+		if {[info exists mainChan] && $mainChan ne ""} {
+			set mainChan [string tolower [string trim $mainChan "\""]]
+		}
+
 		## Initialize our encrypted incoming handler
 		## Binds to input from irc
 		bind pub - +OK ${ns}::encryptedIncomingHandler
@@ -1129,6 +1234,7 @@ namespace eval ::ngBot::plugin::Blow {
 		bind raw - PRIVMSG ${ns}::unencryptedIncomingHandler
 		if {[IsTrue $keyx]} {
 			bind nick - * ${ns}::keyx_nick
+			bind sign - * ${ns}::keyx_quit
 			bind notc - "DH1080_INIT *" ${ns}::keyx_bind
 			bind notc - "DH1080_FINISH *" ${ns}::keyx_bind
 			bind notc - "DH1080_INIT_cbc *" ${ns}::keyx_bind
@@ -1190,6 +1296,7 @@ namespace eval ::ngBot::plugin::Blow {
 		catch {unbind raw - PRIVMSG ${ns}::unencryptedIncomingHandler}
 		if {[IsTrue $keyx]} {
 			catch {unbind nick - * ${ns}::keyx_nick}
+			catch {unbind sign - * ${ns}::keyx_quit}
 			catch {unbind notc - "DH1080_INIT *" ${ns}::keyx_bind}
 			catch {unbind notc - "DH1080_FINISH *" ${ns}::keyx_bind}
 			catch {unbind notc - "DH1080_INIT_cbc *" ${ns}::keyx_bind}

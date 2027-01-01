@@ -81,4 +81,24 @@ ok "grep 'Large.File-GRP' '$LOGF' | grep -q '1h27m22'" "5 GiB at 1000 KB/s recor
 ok "grep 'Large.File-GRP' '$LOGF' | grep -q '{1h27m22s}'" "a duration over a minute is announced in whole seconds"
 rm -f "$d3/big.r00"
 
+# sfv parsing: repeated names count once, files already there (also with another case
+# or separator) get no -missing marker, and the names keep their order
+d4=$(mkrel test Names.Release-GRP)
+: > "$d4/Some_File.r00"
+printf '%s 12345678\r\n' b.r01 some.file.r00 a.r02 B.R01 b.r01 c.r03 a.r02 > "$d4/release.sfv"
+run_zs release.sfv "$d4" 0 >/dev/null 2>&1
+ok "[ \"\$(grep -aoE '(some.file|[a-c])\.r0[0-3]' '$STORAGE$d4/sfvdata' | tr '\n' ' ')\" = 'b.r01 some.file.r00 a.r02 c.r03 ' ]" "repeated sfv names are stored once, in order"
+ok "[ \"\$(cd '$d4' && ls | grep -- '-missing' | tr '\n' ' ')\" = 'a.r02-missing b.r01-missing c.r03-missing ' ]" "only absent files get a -missing marker"
+
+# unlink_missing(): uploading a good file removes both lenient -missing and .bad markers
+d5=$(mkrel test Markers.Release-GRP)
+echo "good-data" > "$stage/b.r01"
+printf 'b.r01 %s\r\n' "$(crc32hex "$stage/b.r01")" > "$d5/release.sfv"
+run_zs release.sfv "$d5" 0 >/dev/null 2>&1
+mv "$d5/b.r01-missing" "$d5/B_r01-missing"
+: > "$d5/B_R01.bad"
+cp "$stage/b.r01" "$d5/"
+upload "$d5" b.r01 >/dev/null 2>&1
+ok "[ ! -e '$d5/B_r01-missing' ] && [ ! -e '$d5/B_R01.bad' ]" "upload removes lenient -missing and .bad markers"
+
 summary

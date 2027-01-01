@@ -73,6 +73,8 @@ if [ ! -z "$RECVDARGS" ]; then
 # PATH=$PATHCHROOTED
 # IMDBLOG=$IMDBLOGCHROOTED
  FILENAME="$RECVDARGS"
+ # a name starting with - would be read as options by grep
+ case "$FILENAME" in -*) FILENAME="./$FILENAME" ;; esac
    RESCAN="${PSXC_IMDB_RESCAN:-}"
    MYTMPFILE=$(strip_glroot "$TMPRESCANFILE")
    PSXCFLAG=$(head -n 1 "$MYTMPFILE" 2>/dev/null | tr -cd '0-9')
@@ -146,7 +148,7 @@ if [ ! -z "$RECVDARGS" ]; then
      fi
     fi
     if [ ! -z "$DOTURL" ]; then
-     DOTURLF="$(basename "$PWD" | sed "s/ /./g")"
+     DOTURLF="./$(basename "$PWD" | sed "s/ /./g")"
      if [ ! "$DOTURL" = "URL" ]; then
       DOTURLF="$DOTURLF"".imdb.html"
       if [ ! -e "$DOTURLF" ] || [ -w "$DOTURLF" ]; then
@@ -180,7 +182,7 @@ if [ ! -z "$RECVDARGS" ]; then
    # .nfo is present). Only for rescan runs with FIXDIRTIME enabled; default is
    # "" - the script does not actively touch directory timestamps.
    if [ ! -z "$FIXDIRTIME" ] && [ ! -z "$RESCAN" ]; then
-    NFO="$(ls -1 *.[Nn][Ff][Oo] 2>/dev/null | head -n 1)"
+    NFO="$(ls -1 -- *.[Nn][Ff][Oo] 2>/dev/null | head -n 1)"
     if [ ! -z "$NFO" ]; then
      touch -r "$NFO" "$(pwd)" >/dev/null 2>&1
     elif [ -f "$DIRDATE_CARRIER" ]; then
@@ -257,17 +259,22 @@ if [ ! -z "$RUNCONTINOUS" ] || [ -z "$RECVDARGS" ]; then
 # Make sure this script isn't already running.
 ##############################################
  LOCKDIR="${IMDBPID}.lock"
+ LOCKDIR_HELD=""
  if mkdir "$LOCKDIR" 2>/dev/null; then
+   LOCKDIR_HELD="$LOCKDIR"
    trap imdb_run_cleanup EXIT
  else
    IMDBPIDCONTENT="$(head -n2 "$IMDBPID" 2>/dev/null | tail -n1)"
-   if [[ -n "$IMDBPIDCONTENT" ]]; then
-     if [[ "$IMDBPIDCONTENT" -ne -1 ]] && [[ -z "$(ps ax | awk '{print $1}' | grep -e "^$IMDBPIDCONTENT$")" ]]; then
-       rmdir "$LOCKDIR" 2>/dev/null
-       mkdir "$LOCKDIR" 2>/dev/null && trap imdb_run_cleanup EXIT
+   if [[ -n "$IMDBPIDCONTENT" ]] && [[ "$IMDBPIDCONTENT" -ne -1 ]] && [[ -z "$(ps ax | awk '{print $1}' | grep -e "^$IMDBPIDCONTENT$")" ]]; then
+     rmdir "$LOCKDIR" 2>/dev/null
+     if mkdir "$LOCKDIR" 2>/dev/null; then
+       LOCKDIR_HELD="$LOCKDIR"
+       trap imdb_run_cleanup EXIT
      else
        exit 0
      fi
+   else
+     exit 0
    fi
  fi
  echo $$ > "$IMDBPID"
@@ -336,7 +343,7 @@ if [ ! -z "$RUNCONTINOUS" ] || [ -z "$RECVDARGS" ]; then
 
  while [ ! -z "$(cat "$IMDBLOG")" ]; do
   IMDBLINE="$(grep -e "/" "$IMDBLOG" | head -n 1)"
-  grep -F -v "$IMDBLINE" "$IMDBLOG" > "$TMPFILE"
+  grep -F -x -v -- "$IMDBLINE" "$IMDBLOG" > "$TMPFILE"
   cat "$TMPFILE" > "$IMDBLOG"
   DOTIMDB="$DOTIMDB_DEFAULT"
   USEBOT="$USEBOT_DEFAULT"
@@ -979,7 +986,7 @@ if [ ! -z "$RUNCONTINOUS" ] || [ -z "$RECVDARGS" ]; then
 # clean up and make ready for next run.
 #######################################
 
-  grep -F -v "$IMDBLINE" "$IMDBLOG" > "$TMPFILE"
+  grep -F -x -v -- "$IMDBLINE" "$IMDBLOG" > "$TMPFILE"
   cat "$TMPFILE" > "$IMDBLOG"
   : > "$TMPFILE"
  done

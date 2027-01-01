@@ -119,10 +119,8 @@ namespace eval ::ngBot {
 
 		## Check binary and file locations
 		foreach {filename filepath} [array get binary] {
-			if {![istrue $bnc(ENABLED)]} {
-				if {[string equal "CURL" $filename]} {continue}
-				if {[string equal "PING" $filename] && ![istrue $bnc(PING)]} {continue}
-			}
+			if {[string equal "CURL" $filename] && ![istrue $bnc(ENABLED)]} {continue}
+			if {[string equal "PING" $filename] && (![istrue $bnc(ENABLED)] || ![istrue $bnc(PING)])} {continue}
 			if {![istrue $enable_irc_invite] && [string equal "PASSCHK" $filename]} {continue}
 
 			if {![file executable $filepath]} {
@@ -474,15 +472,17 @@ namespace eval ::ngBot {
 			set section [${ns}::getsectionname $path]
 
 			# Replace messages with custom messages
-			foreach name [lsort -integer [array names msgreplace]] {
-				set value [split $msgreplace($name) ":"]
-				if {[string equal $event [lindex $value 0]]} {
-					if {[string match -nocase [lindex $value 1] $path]} {
-						set newevent [lindex $value 2]
+			if {[array size msgreplace] > 0} {
+				foreach name [lsort -integer [array names msgreplace]] {
+					set value [split $msgreplace($name) ":"]
+					if {[string equal $event [lindex $value 0]]} {
+						if {[string match -nocase [lindex $value 1] $path]} {
+							set newevent [lindex $value 2]
+						}
 					}
 				}
+				if {[info exists newevent]} { set event $newevent; unset newevent }
 			}
-			if {[info exists newevent]} { set event $newevent; unset newevent }
 		} elseif {[lsearch -exact $msgtypes(DEFAULT) $event] != -1} {
 			set section $defaultsection
 		} else {
@@ -490,28 +490,36 @@ namespace eval ::ngBot {
 			return
 		}
 
-		## If the event is disabled, skip the announce.
-		if {([info exists disable($event)] && $disable($event) == 1)} {
-			${ns}::debug "Announce skipped, \"$event\" is disabled."
-			return
-		}
+		set disabled [expr {[info exists disable($event)] && $disable($event) == 1}]
 
-		## If a pre-event script returns false, skip the announce.
+		## Run pre-event hooks even when the default announce is disabled
+		## (e.g. DeluserBan on DELUSER/PURGED, Blow on SETTOPIC).
+		set blocked -1
 		if {[${ns}::eventhandler precommand $event [list $section $line]]} {
-			if {![info exists variables($event)]} {
-				putlog "\[ngBot\] Error :: \"variables($event)\" not defined in the config, type becomes \"$defaultsection\"."
-				set event $defaultsection
-			}
+			if {!$disabled} {
+				if {![info exists variables($event)]} {
+					putlog "\[ngBot\] Error :: \"variables($event)\" not defined in the config, type becomes \"$defaultsection\"."
+					set event $defaultsection
+				}
 
-			if {![${ns}::eventcheck $section $event]} {
-				${ns}::sndall $event $section [${ns}::ng_format $event $section $line]
+				set blocked [${ns}::eventcheck $section $event]
+				if {!$blocked} {
+					${ns}::sndall $event $section [${ns}::ng_format $event $section $line]
+				}
+			} else {
+				${ns}::debug "Announce skipped, \"$event\" is disabled."
 			}
 		} else {
 			${ns}::debug "Default announce skipped, \"$event\" pre-command script returned false."
 		}
 
-		if {![${ns}::eventcheck $section $event]} {
-			${ns}::eventhandler postcommand $event [list $section $line]
+		if {!$disabled} {
+			if {$blocked == -1} {
+				set blocked [${ns}::eventcheck $section $event]
+			}
+			if {!$blocked} {
+				${ns}::eventhandler postcommand $event [list $section $line]
+			}
 		}
 	}
 
@@ -541,8 +549,8 @@ namespace eval ::ngBot {
 		} elseif {[regexp {^(\S+): user expired.$} $line result user]} {
 			set event "EXPIRED"
 			set data [list $user]
-		} elseif {![regexp {^(\S+): (.+)$} $line result event data] || [string equal "INVITE" $event]} {
-			## INVITE only comes from glftpd.log; here it is a crafted user name.
+		} elseif {![regexp {^(\S+): (.+)$} $line result event data] || [lsearch -exact {LOGIN LOGOUT TAGLINE TIMEOUT} $event] == -1} {
+			## Only genuine login.log events are accepted here; anything else could be a crafted user name.
 			return 0
 		}
 		return 1
@@ -629,23 +637,36 @@ namespace eval ::ngBot {
 		foreach vari $vars {
 			if {[llength $vari] > 1} {
 				set cnt2 0
-				set cnt3 1
+				set nfields [llength $vari]
 				set values [lindex $line $cnt]
+				set loopTmpl $announce(${event}_LOOP${loop})
 				set output2 ""
+				set item ""
 				foreach value $values {
 					if {$cnt2 == 0} {
-						append output2 "$announce(${event}_LOOP${loop})"
+						set item $loopTmpl
 					}
-					if {[string match "*speed" [lindex $vari $cnt2]]} {
-						set output2 [${ns}::replacevar $output2 [lindex $vari $cnt2] [${ns}::format_speed $value $section]]
+					set vname [lindex $vari $cnt2]
+					if {[string match "*speed" $vname]} {
+						set item [${ns}::replacevar $item $vname [${ns}::format_speed $value $section]]
 					} else {
-						set output2 [${ns}::replacevar $output2 [lindex $vari $cnt2] $value]
+						set item [${ns}::replacevar $item $vname $value]
+						if {[string match "*mbytes" $vname]} {
+							set sname "[string range $vname 0 end-6]size"
+							if {[string first $sname $item] != -1 && [lsearch -exact $vari $sname] == -1} {
+								set item [${ns}::replacevar $item $sname [${ns}::format_mb $value $section]]
+							}
+						}
 					}
 					incr cnt2
-					if {[string equal "" [lindex $vari $cnt2]]} {
-						incr cnt3
+					if {$cnt2 >= $nfields} {
+						append output2 $item
+						set item ""
 						set cnt2 0
 					}
+				}
+				if {$item ne ""} {
+					append output2 $item
 				}
 				set output2 [${ns}::replacevar $output2 "%section" $section]
 				set output2 [${ns}::replacevar $output2 "%sitename" $sitename]
@@ -658,6 +679,12 @@ namespace eval ::ngBot {
 					set output [${ns}::replacevar $output $vari [${ns}::format_speed [lindex $line $cnt] $section]]
 				} else {
 					set output [${ns}::replacevar $output $vari [lindex $line $cnt]]
+					if {[string match "*mbytes" $vari]} {
+						set sname "[string range $vari 0 end-6]size"
+						if {[string first $sname $output] != -1 && [lsearch -exact $vars $sname] == -1} {
+							set output [${ns}::replacevar $output $sname [${ns}::format_mb [lindex $line $cnt] $section]]
+						}
+					}
 				}
 			}
 			incr cnt
@@ -698,13 +725,70 @@ namespace eval ::ngBot {
 		return [format "%.*f%s" $dec $amount $unit]
 	}
 
+	proc format_mb {value section} {
+		variable ns
+		variable theme
+		variable sizemeasure
+		variable sizethreshold
+
+		if {![string is double -strict $value]} {
+			return $value
+		}
+
+		set mode "auto"
+		if {[info exists sizemeasure]} {
+			set mode [string tolower $sizemeasure]
+		}
+		set thresh 1024.0
+		if {[info exists sizethreshold] && [string is double -strict $sizethreshold] && $sizethreshold > 0} {
+			set thresh [expr {double($sizethreshold)}]
+		}
+
+		switch -exact -- $mode {
+			"mb" {
+				set val [format "%.1f" $value]
+				set tkey "SIZE_MB"
+			}
+			"gb" {
+				set val [format "%.2f" [expr {$value / $thresh}]]
+				set tkey "SIZE_GB"
+			}
+			"tb" {
+				set val [format "%.2f" [expr {$value / ($thresh * $thresh)}]]
+				set tkey "SIZE_TB"
+			}
+			"disabled" {
+				return $value
+			}
+			default {
+				if {abs($value) >= ($thresh * $thresh)} {
+					set val [format "%.2f" [expr {$value / ($thresh * $thresh)}]]
+					set tkey "SIZE_TB"
+				} elseif {abs($value) >= $thresh} {
+					set val [format "%.2f" [expr {$value / $thresh}]]
+					set tkey "SIZE_GB"
+				} else {
+					set val [format "%.1f" $value]
+					set tkey "SIZE_MB"
+				}
+			}
+		}
+
+		if {[info exists theme($tkey)]} {
+			set type $theme($tkey)
+		} else {
+			set type "\002%value\002[string range $tkey 5 end]"
+		}
+		return [${ns}::themereplace [${ns}::replacevar $type "%value" $val] $section]
+	}
+
 	proc format_speed {value section} {
 		variable ns
 		variable theme
 		variable speedmeasure
 		variable speedthreshold
 
-		if {![string is double $value]} {
+		if {![string is double -strict $value]} {
 			return $value
 		}
 
@@ -809,8 +893,10 @@ namespace eval ::ngBot {
 	}
 
 	proc trimtail {strsrc strrm} {
-		if { [expr [string length $strsrc] - [string length $strrm]] == [string last $strrm $strsrc] } {
-			return [string range $strsrc 0 [expr [string length $strsrc] - [string length $strrm] - 1]]
+		set slen [string length $strsrc]
+		set rlen [string length $strrm]
+		if {[expr {$slen - $rlen}] == [string last $strrm $strsrc]} {
+			return [string range $strsrc 0 [expr {$slen - $rlen - 1}]]
 		}
 		return $strsrc
 	}
@@ -823,6 +909,8 @@ namespace eval ::ngBot {
 		variable ns
 		variable chanlist
 		variable redirect
+		variable splitter
+		variable disable
 
 		if {[info exists redirect($event)]} {
 			set channels $redirect($event)
@@ -833,8 +921,18 @@ namespace eval ::ngBot {
 			putlog "\[ngBot\] Error :: \"chanlist($section)\" not defined in the config."
 			return
 		}
+		if {[info exists disable($section)] && $disable($section) == 1} {
+			return
+		}
+		## Format theme codes once instead of repeating per target channel.
+		set rendered {}
+		foreach line [split $text $splitter(CHAR)] {
+			lappend rendered [${ns}::themereplace $line $section]
+		}
 		foreach chan $channels {
-			${ns}::sndone $chan $text $section
+			foreach line $rendered {
+				putquick "PRIVMSG $chan :$line"
+			}
 		}
 	}
 
@@ -865,7 +963,7 @@ namespace eval ::ngBot {
 		variable disable
 		variable mainchan
 
-		if {$disable(TRIGINALLCHAN) == 1 && [lsearch [string tolower $mainchan] [string tolower $chan]] == -1} {
+		if {$disable(TRIGINALLCHAN) == 1 && [lsearch -exact [string tolower $mainchan] [string tolower $chan]] == -1} {
 			if {[info exists ::mclastbind]} {set ::lastbind $::mclastbind}
 			putlog "\[ngBot\] Warning :: \002$nick\002 tried to use \002$::lastbind\002 from an invalid channel ($chan)."
 			return -code return
@@ -877,12 +975,13 @@ namespace eval ::ngBot {
 		variable cmdpre
 		variable announcetochan
 
-		if {[istrue $bindnopre]} {
-			set trimupperbind [string toupper [string range $bind 1 end]]
-			if {[info exists announcetochan($trimupperbind)]} { return $announcetochan($trimupperbind) }
+		foreach pre $cmdpre {
+			set plen [string length $pre]
+			if {$plen > 0 && [string equal -nocase -length $plen $pre $bind]} {
+				set trimupperbind [string toupper [string range $bind $plen end]]
+				if {[info exists announcetochan($trimupperbind)]} { return $announcetochan($trimupperbind) }
+			}
 		}
-		set trimupperbind [string toupper [string range $bind [string length $cmdpre] end]]
-		if {[info exists announcetochan($trimupperbind)]} { return $announcetochan($trimupperbind) }
 
 		return $default
 	}
@@ -908,6 +1007,8 @@ namespace eval ::ngBot {
 			} elseif {[string equal -nocase "-m" $arg] || [string equal -nocase "-max" $arg]} {
 				set arg [lindex $argv [incr i]]
 				if {![string is digit -strict $arg]} {return 0}
+				## Parse as decimal so leading zeros (e.g. "099999") cannot fall back to string comparison in Tcl 8.
+				scan $arg %d arg
 				set results [expr {$arg < $maximum_results ? $arg : $maximum_results}]
 			} elseif {![string equal -length 1 "-" $arg] || $i == ($argc - 1)} {
 				## The lrange result must be joined to reverse the effect of the "split".
@@ -1422,6 +1523,9 @@ namespace eval ::ngBot {
 				set random($name) [${ns}::themereplace_startup $random($name)]
 			}
 		}
+		if {![info exists theme(SIZE_MB)]} {set theme(SIZE_MB) "%b{%value}MB"}
+		if {![info exists theme(SIZE_GB)]} {set theme(SIZE_GB) "%b{%value}GB"}
+		if {![info exists theme(SIZE_TB)]} {set theme(SIZE_TB) "%b{%value}TB"}
 		foreach name [array names announce] {set announce($name) [${ns}::themereplace_startup $announce($name)]}
 		foreach name [array names theme] {set theme($name) [${ns}::themereplace_startup $theme($name)]}
 		foreach name [array names theme_fakes] {set theme_fakes($name) [${ns}::themereplace_startup $theme_fakes($name)]}
@@ -1467,7 +1571,7 @@ namespace eval ::ngBot {
 				set tmpPadString $padString
 				regsub -all {\003\d\d} $tmpPadString {} tmpPadString
 				set tmpPadString [string map {\002 "" \003 "" \037 ""} $tmpPadString]
-				incr padLength [expr [string length $padString] - [string length $tmpPadString]]
+				incr padLength [expr {[string length $padString] - [string length $tmpPadString]}]
 
 				if {[string length $padString] >= $padLength} {
 					set paddedString $padString
@@ -1476,7 +1580,7 @@ namespace eval ::ngBot {
 				} elseif {$padOp == "r"} {
 					set paddedString [format "%*s" $padLength $padString]
 				} elseif {$padOp == "m"} {
-					set paddedString [format "%*s%s" [expr ($padLength - [string length $padString]) / 2] "" $padString]
+					set paddedString [format "%*s%s" [expr {($padLength - [string length $padString]) / 2}] "" $padString]
 					set paddedString [format "%-*s" $padLength $paddedString]
 				}
 
@@ -1491,13 +1595,20 @@ namespace eval ::ngBot {
 			regsub -all {%u\{([^\{\}]+)\}} $targetString {\\037\1\\037} targetString
 			regsub -all {(%c\d\{[^\{\}]+\})(\d)} $targetString {\1\\002\\002\2} targetString
 
-			set colorString [format "COLOR_%s_1" $section]
-			if {[lsearch -exact [array names theme] $colorString] != -1} {
-				regsub -all {%c(\d)\{([^\{\}]+)\}} $targetString {\\003$theme([format "COLOR_%s_" $section]\1)\2\\003} targetString
-				regsub {\003(\d)(?!\d)} $targetString {\\0030\1} targetString
-			} else {
-				regsub -all {%c(\d)\{([^\{\}]+)\}} $targetString {\\003$theme(COLOR\1)\2\\003} targetString
-				regsub {\003(\d)(?!\d)} $targetString {\\0030\1} targetString
+			set colorPrefix "COLOR"
+			if {[info exists theme([format "COLOR_%s_1" $section])]} {
+				set colorPrefix [format "COLOR_%s_" $section]
+			}
+			while {[regexp {%c(\d)\{([^\{\}]+)\}} $targetString match cidx ctext]} {
+				set ckey "${colorPrefix}${cidx}"
+				if {[info exists theme($ckey)]} {
+					set cval $theme($ckey)
+					regsub {^(\d)(?!\d)} $cval {0\1} cval
+					set repl "\\003${cval}${ctext}\\003"
+				} else {
+					set repl $ctext
+				}
+				set targetString [string map [list $match $repl] $targetString]
 			}
 		}
 		return [subst $targetString]

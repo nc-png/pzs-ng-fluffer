@@ -316,7 +316,9 @@ audio_nosort_dirs <PATHS>
 
 audio_types <STRING>
 	Comma-separated list of files considered to be audio files. Sorting will
-	apply on directories containing these.
+	apply on directories containing these. Built-in metadata parsing supports
+	mp3, flac (native fallback when built without libFLAC), ogg, oga, opus,
+	and m4a.
 	Default: "mp3,flac"
 
 audio_year_check <TRUE|FALSE>
@@ -1240,7 +1242,7 @@ message_group_header <STRING|DISABLED>
 
 message_header <STRING|DISABLED>
 	Define here what should be put in the top of the complete_message.
-	Default: ".-----------------====-------------------------== PZS-NG v1.2.2 ===--.\n"
+	Default: ".-----------------====-------------------------== PZS-NG v1.2.3 ===--.\n"
 
 message_audio <STRING|DISABLED>
 	Define here a special complete_message for audio-releases.

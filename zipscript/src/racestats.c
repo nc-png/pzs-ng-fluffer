@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -42,7 +43,6 @@ static int valid_rel_path(const char *p)
 int 
 main(int argc, char **argv)
 {
-	int		n=0;
 	GLOBAL		g;
 
 	if (argc == 1) {
@@ -75,18 +75,14 @@ main(int argc, char **argv)
 		printf("%s: invalid path argument: %s\n", argv[0], argv[1]);
 		goto END;
 	}
-	snprintf(g.l.path, PATH_MAX, "%s", argv[1]);
-
-	n = strlen(g.l.path);
-	if (g.l.path[n] == '/') {
-		g.l.path[n] = 0;
-	}
-	if (chdir(g.l.path))
+	if (chdir(argv[1]))
+		goto END;
+	if (!getcwd(g.l.path, PATH_MAX))
 		goto END;
 
 	getrelname(&g);
 
-	if (snprintf(g.l.race, PATH_MAX, storage "/%s/racedata", argv[1]) >= PATH_MAX) {
+	if (snprintf(g.l.race, PATH_MAX, storage "/%s/racedata", g.l.path) >= PATH_MAX) {
 		printf("%s: invalid path argument: %s\n", argv[0], argv[1]);
 		goto END;
 	}
@@ -94,22 +90,22 @@ main(int argc, char **argv)
 		goto END;
 
 	readrace(g.l.race, &g.v, g.ui, g.gi);
-	if (snprintf(g.l.sfv, PATH_MAX, storage "/%s/sfvdata", argv[1]) >= PATH_MAX) {
+	if (snprintf(g.l.sfv, PATH_MAX, storage "/%s/sfvdata", g.l.path) >= PATH_MAX) {
 		printf("%s: invalid path argument: %s\n", argv[0], argv[1]);
 		goto END;
 	}
 
 	if (!fileexists(g.l.sfv)) {
-		if (fileexists(g.l.sfv)) {
-//			g.v.total.files = read_diz("file_id.diz");
-			g.v.total.files = read_diz();
+		int diz_files = read_diz();
+		if (diz_files > 0) {
+			g.v.total.files = diz_files;
 			g.v.total.files_missing += g.v.total.files;
 		} else {
 			g.v.total.files -= g.v.total.files_missing;
 			g.v.total.files_missing = 0;
 		}
 	} else {
-		readsfv(g.l.path, &g.v, 0);
+		readsfv(g.l.sfv, &g.v, 0);
 	}
 
 	sortstats(&g.v, g.ui, g.gi);

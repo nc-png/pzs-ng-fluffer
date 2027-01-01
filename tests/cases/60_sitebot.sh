@@ -28,6 +28,7 @@ try "variables in a field aren't expanded"             {leak $::SECRET here}   {
 try "backslash in a field is kept"                     {AC\DC %T{ac\dc}}       {AC\DC Ac\dc}
 try "case markers render"                              {%T{hello world} %U{up} %L{DOWN}} {Hello world UP down}
 try "bold/underline render around a bracketed word"    {%b{new} [stats] %u{dir}} {<b>new<b> [stats] <u>dir<u>}
+try "undefined color code renders text without crashing" {rel %c9{tag} end} {rel tag end}
 EOF
 tclsh "$WORK/tr.tcl" "$TREE/sitebot/ngBot.tcl" >"$WORK/tr.o" 2>&1
 grep -q '^PASS\|^FAIL' "$WORK/tr.o" || _no "themereplace test script ran" "$(head -c200 "$WORK/tr.o")"
@@ -106,6 +107,8 @@ namespace eval ::ngBot {
 }
 
 source $blow_path
+set default_keyx $::ngBot::plugin::Blow::keyx
+set ::ngBot::plugin::Blow::keyx true
 set ::ngBot::plugin::Blow::blowso ""
 set ::ngBot::plugin::Blow::fishpy $mock_fish
 set ::ngBot::plugin::Blow::trustedUsers ""
@@ -138,6 +141,9 @@ proc reset_state {} {
 proc check {name cond {detail ""}} {
 	if {$cond} { puts "PASS $name" } else { puts "FAIL $name ($detail)" }
 }
+
+# 0. Legacy DH1080 key exchange is disabled by default
+check "Blow disables legacy DH1080 keyx by default" [expr {[string is false -strict $default_keyx]}] "default_keyx=$default_keyx"
 
 # 1. Binds include both FiSH and Mircryption _cbc notices
 set has_mirc_init [expr {[lsearch -exact $::binds_reg [list notc "DH1080_INIT_cbc *" ::ngBot::plugin::Blow::keyx_bind]] != -1}]
@@ -301,7 +307,110 @@ set inv_msg [lindex $::sent 0 1]
 check "INVITE passes through unencrypted while keyx is in flight" \
 	[expr {$inv_msg eq "INVITE Ivan #chan1"}] "sent=$::sent"
 
-# 15. deinit cleans up without errors
+# 15. allowUnencrypted=false blocks cleartext to unconfigured channel
+reset_state
+set ::ngBot::plugin::Blow::allowUnencrypted false
+set ::sent {}
+putserv "PRIVMSG #unconfigured :top secret"
+check "allowUnencrypted false blocks cleartext to unconfigured channel" \
+	[expr {[llength $::sent] == 0}] "sent=$::sent"
+set ::ngBot::plugin::Blow::allowUnencrypted true
+putserv "PRIVMSG #unconfigured :public ok"
+check "allowUnencrypted true allows cleartext to unconfigured channel" \
+	[expr {[lindex $::sent 0 1] eq "PRIVMSG #unconfigured :public ok"}] "sent=$::sent"
+set ::ngBot::plugin::Blow::allowUnencrypted false
+
+# 16. keyxUsers enforced independently of trustedUsers, deleted users (flag 6) rejected
+reset_state
+set ::ngBot::location(USERS) "[file dirname $mock_fish]/blow_users"
+file mkdir $::ngBot::location(USERS)
+foreach {u f g} {opuser 13 STAFF reguser 3 USERS deluser 136 STAFF} {
+	set fh [open "$::ngBot::location(USERS)/$u" w]
+	puts $fh "FLAGS $f\nGROUP $g 0"
+	close $fh
+}
+proc ::ngBot::plugin::Blow::GetFtpUser {nick} {
+	switch -- $nick {
+		OpNick  { return opuser }
+		RegNick { return reguser }
+		DelNick { return deluser }
+		default { return "" }
+	}
+}
+proc ::ngBot::rightscheck {rights user group flags} {
+	if {$rights eq "=STAFF"} { return [expr {$group eq "STAFF"}] }
+	if {$rights eq "1"} { return [expr {[string first "1" $flags] != -1}] }
+	return 0
+}
+set ::ngBot::plugin::Blow::trustedUsers ""
+set ::ngBot::plugin::Blow::keyxUsers "=STAFF"
+::ngBot::plugin::Blow::keyx_bind RegNick u@h * "DH1080_INIT $peer_pub CBC" SiteBot
+set reg_key [::ngBot::plugin::Blow::getKey RegNick]
+::ngBot::plugin::Blow::keyx_bind DelNick u@h * "DH1080_INIT $peer_pub CBC" SiteBot
+set del_key [::ngBot::plugin::Blow::getKey DelNick]
+::ngBot::plugin::Blow::keyx_bind OpNick u@h * "DH1080_INIT $peer_pub CBC" SiteBot
+set op_key [::ngBot::plugin::Blow::getKey OpNick]
+check "keyxUsers enforces rights when trustedUsers is empty and rejects flag 6" \
+	[expr {$reg_key eq "" && $del_key eq "" && [string match "cbc:*" $op_key]}] \
+	"reg={$reg_key} del={$del_key} op={$op_key}"
+# trustedUsers set with keyxUsers empty must not break keyx
+reset_state
+set ::ngBot::plugin::Blow::trustedUsers "1"
+set ::ngBot::plugin::Blow::keyxUsers ""
+::ngBot::plugin::Blow::keyx_bind RegNick u@h * "DH1080_INIT $peer_pub CBC" SiteBot
+check "trustedUsers set with empty keyxUsers still allows keyx" \
+	[expr {[string match "cbc:*" [::ngBot::plugin::Blow::getKey RegNick]]}]
+
+# 17. unencryptedIncomingHandler enforces trustedUsers on unencrypted PMs and clears sender blowkey
+reset_state
+set ::ngBot::plugin::Blow::trustedUsers "1"
+set ::ngBot::plugin::Blow::keyxUsers ""
+set ::ngBot::plugin::Blow::allowUnencrypted false
+set ::ngBot::plugin::Blow::keyxAllowUnencrypted true
+::ngBot::plugin::Blow::keyx_bind OpNick u@h * "DH1080_INIT $peer_pub CBC" SiteBot
+set rc_untrusted [::ngBot::plugin::Blow::unencryptedIncomingHandler "RegNick!u@h" PRIVMSG "SiteBot :!invite"]
+set rc_trusted   [::ngBot::plugin::Blow::unencryptedIncomingHandler "OpNick!u@h" PRIVMSG "SiteBot :!invite"]
+check "unencrypted PM rejects untrusted user and clears stale sender blowkey for trusted user" \
+	[expr {$rc_untrusted == 1 && $rc_trusted == 0 && [::ngBot::plugin::Blow::getKey OpNick] eq ""}] \
+	"untrusted=$rc_untrusted trusted=$rc_trusted key={[::ngBot::plugin::Blow::getKey OpNick]}"
+set ::ngBot::plugin::Blow::trustedUsers ""
+
+# 18. IrcTopic does not leak private channel topic to DEFAULT, GetTopic handles quotes/braces
+reset_state
+set ::ngBot::plugin::Blow::blowkey(#staff) "cbc:STAFFKEY"
+proc topic {chan} { return {+OK CIPHERTEXT} }
+set ::topic_one {}; set ::topic_all {}
+proc ::ngBot::sndone {t m} { lappend ::topic_one [list $t $m] }
+proc ::ngBot::sndall {e s m} { lappend ::topic_all [list $e $s $m] }
+proc ::ngBot::ng_format {e s l} { return [lindex $l 0] }
+::ngBot::plugin::Blow::IrcTopic OpNick u@h * #staff ""
+check "IrcTopic replies to invoking channel instead of leaking to DEFAULT" \
+	[expr {[lindex $::topic_one 0 0] eq "#staff" && [llength $::topic_all] == 0}] \
+	"one=$::topic_one all=$::topic_all"
+proc topic {chan} { return "unmatched \"quote and \{brace" }
+set rc_gt [catch {::ngBot::plugin::Blow::GetTopic #staff} gt_out]
+check "GetTopic handles unmatched quotes and braces without Tcl list error" \
+	[expr {$rc_gt == 0 && $gt_out eq "unmatched \"quote and \{brace"}] "rc=$rc_gt out=$gt_out"
+
+# 19. breakLine + put_bind split long messages cleanly in exact order
+reset_state
+set ::ngBot::plugin::Blow::blowkey(#long) "cbc:LONGKEY"
+set ::ngBot::plugin::Blow::maxLength 20
+set ::sent {}
+set longmsg "alpha beta gamma delta epsilon zeta eta theta iota"
+putserv "PRIVMSG #long :$longmsg"
+set reassembled {}
+foreach entry $::sent {
+	if {[regexp {ENC\(cbc:LONGKEY\):(.*)$} [lindex $entry 1] -> part]} {
+		lappend reassembled $part
+	}
+}
+check "breakLine splits long messages in order without duplication or truncation" \
+	[expr {[join $reassembled " "] eq $longmsg && [llength $reassembled] >= 3}] \
+	"got={[join $reassembled { | }]}"
+set ::ngBot::plugin::Blow::maxLength 305
+
+# 20. deinit cleans up without errors
 set rc_deinit [catch {::ngBot::plugin::Blow::deinit} err_deinit]
 check "Blow deinit cleans up cleanly" [expr {$rc_deinit == 0}] "err=$err_deinit"
 EOF
@@ -315,6 +424,10 @@ cp -r "$TREE/sitebot/modules" "$TREE/sitebot/themes" "$TREE/sitebot/ngBot.tcl" \
 	"$TREE/sitebot/ngBot.conf.defaults" "$TREE/sitebot/ngBot.vars" "$WORK/bot/"
 printf 'FLAGS 3\nTAGLINE hi\nGROUP users 0\n' > "$WORK/bot/users/bob"
 printf 'FLAGS 3\nTAGLINE {oops\nGROUP users 0\n' > "$WORK/bot/users/brace"
+printf 'FLAGS 13\nGROUP STAFF 0\n' > "$WORK/bot/users/boss"
+printf 'FLAGS 136\nGROUP STAFF 0\n' > "$WORK/bot/users/gone"
+printf '#!/bin/sh\n[ "$2" = pw ] && echo MATCH || echo NOMATCH\n' > "$WORK/bot/passchk"
+chmod +x "$WORK/bot/passchk"
 cat > "$WORK/bot/who" <<'EOF'
 #!/bin/sh
 echo '"USER" "1" "mallory" "g" "ID" "900" "bad"tag" "1h" "" "0%" "/site" "1"'
@@ -334,6 +447,7 @@ set invite_channels "#main"
 set privchannel(#STAFF) "1"
 set location(USERS) "$WORK/bot/users"
 set binary(WHO) "$WORK/bot/who"
+set binary(PASSCHK) "$WORK/bot/passchk"
 set announce(THEMEFILE) "themes/default.zst"
 set max_log_change 100000
 EOF
@@ -384,17 +498,113 @@ feed 1 "$date \[123     \] INVITE: evil bob g 1: id@host (2001:db8::1): Login fa
 check "a failed login can't fake an INVITE" [expr {![sent "INVITE *"]}]
 feed 1 "$date \[123     \] INVITE: evil bob g 1"
 check "login.log can't carry an INVITE" [expr {![sent "INVITE *"]}]
+feed 1 "$date \[123     \] SETTOPIC: #main pwned"
+check "login.log can't forge SETTOPIC" [expr {[llength $::sent] == 0}]
+set rc [::ngBot::parselogin "DELUSER: 'op' deleted user 'bob'." ev data]
+check "parselogin rejects forged DELUSER" [expr {!$rc}]
+set rc [::ngBot::parselogin "LOGIN: id@host 1.2.3.4 bnc bob grp tag" ev data]
+check "parselogin still accepts LOGIN" [expr {$rc && $ev eq "LOGIN"}]
 set rc [::ngBot::parselogin "joe: id@host (2001:db8::1): Login failure. (wrong password)" ev data]
 check "an IPv6 login failure is recognised" [expr {$rc && $ev eq "BADPASSWORD" && $data eq "joe id@host 2001:db8::1"}]
 set rc [::ngBot::parselogin "joe: id@host (192.0.2.1): Login failure. (wrong password)" ev data]
 check "an IPv4 login failure is recognised" [expr {$rc && $ev eq "BADPASSWORD" && $data eq "joe id@host 192.0.2.1"}]
+set ::post_fired 0
+proc ::test_post_inv args { incr ::post_fired }
+lappend ::ngBot::postcommand(INVITEUSER) ::test_post_inv
 feed 0 "$date INVITE: \"evil #STAFF\" \"bob\" \"users\" \"3\" \"tag\""
-check "a nick with a space can't add a channel" [expr {![sent "INVITE *"]}]
+check "a nick with a space can't add a channel or fire postcommand" [expr {![sent "INVITE *"] && $::post_fired == 0}]
+set ::ngBot::invite_channels_rights "!*"
+feed 0 "$date INVITE: \"alice\" \"bob\" \"users\" \"3\" \"tag\""
+check "unauthorized invite doesn't fire postcommand" [expr {![sent "INVITE *"] && $::post_fired == 0}]
+set ::ngBot::invite_channels_rights "*"
+set ::ngBot::postcommand(INVITEUSER) {}
+
+# Disabled event still runs precommand (DeluserBan on DELUSER, Blow on SETTOPIC) without announcing
+set ::pre_fired 0
+proc ::test_pre_del {ev sec data} { incr ::pre_fired; return 1 }
+lappend ::ngBot::precommand(DELUSER) ::test_pre_del
+set ::ngBot::disable(DELUSER) 1
+feed 2 "$date \[123     \] 'op' deleted user 'bob'."
+check "disabled DELUSER still runs precommand without announcing" [expr {$::pre_fired == 1 && [llength $::sent] == 0}]
+set ::ngBot::precommand(DELUSER) {}
+
+# BADMSGINVITE honours redirect(BADMSGINVITE)
+set ::ngBot::disable(BADMSGINVITE) 0
+set ::ngBot::redirect(BADMSGINVITE) "#staff-alerts"
+set ::sent {}; ::ngBot::module::glftpd::cmd_invite nick u@h * "boss wrongpw"
+check "BADMSGINVITE honours redirect(BADMSGINVITE)" [sent "PRIVMSG #staff-alerts :*"]
+unset ::ngBot::redirect(BADMSGINVITE)
+set ::ngBot::disable(BADMSGINVITE) 1
+
+# getoptions -max with leading zero cannot bypass maximum_results
+set res 0; set oth ""
+::ngBot::getoptions "-max 099999" res oth
+check "getoptions caps leading-zero -max at maximum_results" [expr {$res == $::ngBot::maximum_results}]
+
+# announcetochancheck matches configured prefixes when bindnopre is TRUE
+set ::ngBot::cmdpre [list "!pn" "!"]
+set ::ngBot::bindnopre "TRUE"
+set ::ngBot::announcetochan(FREE) "YES"
+check "announcetochancheck matches !pnfree with bindnopre TRUE" [expr {[::ngBot::announcetochancheck "!pnfree" "NO"] eq "YES"}]
+
+# checkchan matches channels with glob metacharacters literally
+set ::ngBot::disable(TRIGINALLCHAN) 1
+set ::ngBot::mainchan "#\[site\]"
+set ::cc_ok 0
+proc ::run_cc {} { ::ngBot::checkchan nick "#\[site\]"; set ::cc_ok 1 }
+::run_cc
+check "checkchan matches literal bracketed channel name" [expr {$::cc_ok == 1}]
+set ::ngBot::mainchan "#main"
+
+# format_speed does not crash on empty string
+set rc_fs [catch {::ngBot::format_speed "" TEST} fs_out]
+check "format_speed handles empty speed without error" [expr {$rc_fs == 0 && $fs_out eq ""}]
+
+# format_mb and *_size sibling cookies (auto MB/GB/TB, backwards-compatible *_mbytes)
+set ::ngBot::sizemeasure "auto"
+set ::ngBot::sizethreshold 1024
+check "format_mb auto keeps <1024 MB in MB" [expr {[::ngBot::format_mb 512 TEST] eq "\002512.0\002MB"}]
+check "format_mb auto promotes >=1024 MB to GB" [expr {[::ngBot::format_mb 51200 TEST] eq "\00250.00\002GB"}]
+check "format_mb auto promotes >=1024*1024 MB to TB" [expr {[::ngBot::format_mb 1572864 TEST] eq "\0021.50\002TB"}]
+check "format_mb passes non-numeric values unchanged" [expr {[::ngBot::format_mb "N/A" TEST] eq "N/A"}]
+set ::ngBot::sizemeasure "gb"
+check "format_mb gb forces GB unit" [expr {[::ngBot::format_mb 512 TEST] eq "\0020.50\002GB"}]
+set ::ngBot::sizemeasure "disabled"
+check "format_mb disabled returns raw value" [expr {[::ngBot::format_mb 51200 TEST] eq "51200"}]
+set ::ngBot::sizemeasure "auto"
+
+set ::ngBot::variables(TEST_SZ) "%pf %t_mbytes {%u_racer_name %u_racer_mbytes}"
+set ::ngBot::announce(TEST_SZ) "%t_mbytesMB|%t_size|%loop1"
+set ::ngBot::announce(TEST_SZ_LOOP1) "%u_racer_name:%u_racer_mbytesMB/%u_racer_size%splitter"
+set sz_out [::ngBot::ng_format TEST_SZ TEST [list "/site/x/Rel" 51200 [list alice 2048 bob 512]]]
+check "ng_format keeps *_mbytes raw and auto-scales *_size in body and %loop" \
+	[expr {[string first "51200MB|\00250.00\002GB|alice:2048MB/\0022.00\002GB, bob:512MB/\002512.0\002MB" $sz_out] != -1}]
+
+# NUKEES %hsize auto-scales while legacy %size stays raw MB
+set old_nukees $::ngBot::announce(NUKEES)
+set ::ngBot::announce(NUKEES) "%u_name %size|%hsize"
+set ::sent {}
+feed 0 "$date NUKE: \"/site/x/BigNuke\" \"op\" \"3\" \"bad\" \"alice 2097152\""
+set ::ngBot::announce(NUKEES) $old_nukees
+check "NUKEES preserves raw %size and auto-scales %hsize" [sent "*alice 2048.0|\0022.00\002GB*"]
+
+proc msginvite {argv} { set ::sent {}; set ::logged {}; ::ngBot::module::glftpd::cmd_invite nick u@h * $argv }
+msginvite "boss pw"
+check "!invite lets a siteop into a private channel" [expr {[sent "INVITE nick #main"] && [sent "INVITE nick #STAFF"]}]
+msginvite "gone pw"
+check "!invite refuses a deleted siteop everywhere" [expr {![sent "INVITE *"]}]
+feed 0 "$date INVITE: \"nick\" \"gone\" \"STAFF\" \"136\" \"tag\""
+check "SITE INVITE refuses a deleted siteop everywhere" [expr {![sent "INVITE *"]}]
 
 feed 0 "$date INVITE: \"alice\" \"brace\" \"users\" \"3\" \"tag\"" $next
 check "a brace in a user file's tagline doesn't stop the invite" [expr {[sent "INVITE alice #main"] && [sent "*NextRel*"]}]
 feed 0 "$date NEWDIR: \"/site/x/a%c9{x}\" \"bob\" \"users\" \"t\"" $next
-check "a line that fails doesn't drop the next one" [sent "*NextRel*"]
+check "undefined color code in release name doesn't drop announce or next line" [expr {[llength $::sent] == 2 && [sent "*NextRel*"]}]
+proc ::test_throw_once {ev sec data} { if {[string match "*BoomRel*" [lindex $data 0]]} { error "boom" }; return 1 }
+lappend ::ngBot::precommand(NEWDIR) ::test_throw_once
+feed 0 "$date NEWDIR: \"/site/x/BoomRel\" \"bob\" \"users\" \"t\"" $next
+set ::ngBot::precommand(NEWDIR) {}
+check "a failing line doesn't drop the next one" [sent "*NextRel*"]
 feed 0 "$date NEWDIR: \"/site/x/a%l08{x}\" \"bob\" \"users\" \"t\"" $next
 check "a padding width with a leading zero renders" [expr {[llength $::sent] == 2}]
 

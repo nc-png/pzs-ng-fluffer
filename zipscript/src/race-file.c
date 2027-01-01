@@ -55,11 +55,15 @@ maketempdir(char *path)
 
 	snprintf(full_path, PATH_MAX, "%s/%s", storage, path);
 
+	/* fast path: parent directories already exist (uploads 2..N) */
+	if (mkdir(full_path, 0777) == 0 || errno == EEXIST)
+		return;
+
 	/* work recursively */
 	for (p = full_path; *p; p++) {
 		if (*p == '/') {
 			*p = '\0';
-			if (strlen(full_path) && mkdir(full_path, 0777) == -1 && errno != EEXIST)
+			if (full_path[0] && mkdir(full_path, 0777) == -1 && errno != EEXIST)
 				d_log("maketempdir: Failed to create tempdir (%s): %s\n", full_path, strerror(errno));
 			*p = '/';
 		}
@@ -68,6 +72,244 @@ maketempdir(char *path)
 	/* the final entry */
 	if (mkdir(full_path, 0777) == -1 && errno != EEXIST)
 		d_log("maketempdir: Failed to create tempdir (%s): %s\n", full_path, strerror(errno));
+}
+
+static int read_racedata_chunk(int fd, RACEDATA *buf, size_t max_recs, size_t *out_recs, size_t *out_rem);
+static int append_racedata(RACEDATA **arr, size_t *len, size_t *cap, const RACEDATA *rd);
+static int rewrite_racedata(const char *path, const RACEDATA *recs, size_t count);
+
+/*
+ * Open-addressed FNV-1a string set and SFV lookup map, shared by readsfv(),
+ * delete_sfv(), testfiles(), and copysfv() to avoid O(n^2) rescans.
+ */
+struct nameset {
+	char		**slots;
+	size_t		cap;
+	size_t		len;
+};
+
+static uint32_t
+name_hash(const char *s)
+{
+	uint32_t	h = 2166136261u;
+
+	for (; *s; s++) {
+		h ^= (unsigned char)*s;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static int
+nameset_grow(struct nameset *ns)
+{
+	size_t		new_cap;
+	char		**new_slots;
+	size_t		i, mask;
+
+	if (ns->cap > SIZE_MAX / 2)
+		return -1;
+	new_cap = ns->cap ? ns->cap * 2 : 64;
+	if (new_cap > SIZE_MAX / sizeof(*new_slots))
+		return -1;
+	new_slots = calloc(new_cap, sizeof(*new_slots));
+	if (!new_slots)
+		return -1;
+	mask = new_cap - 1;
+	for (i = 0; i < ns->cap; i++) {
+		if (ns->slots[i]) {
+			size_t idx = (size_t)name_hash(ns->slots[i]) & mask;
+
+			while (new_slots[idx])
+				idx = (idx + 1) & mask;
+			new_slots[idx] = ns->slots[i];
+		}
+	}
+	free(ns->slots);
+	ns->slots = new_slots;
+	ns->cap = new_cap;
+	return 0;
+}
+
+static int
+nameset_has(const struct nameset *ns, const char *name)
+{
+	size_t		mask, idx;
+
+	if (!ns->cap)
+		return 0;
+	mask = ns->cap - 1;
+	idx = (size_t)name_hash(name) & mask;
+	while (ns->slots[idx]) {
+		if (!strcmp(ns->slots[idx], name))
+			return 1;
+		idx = (idx + 1) & mask;
+	}
+	return 0;
+}
+
+/* returns 1 if already present, 0 if inserted, -1 on allocation failure */
+static int
+nameset_add(struct nameset *ns, const char *name)
+{
+	size_t		mask, idx;
+	char		*copy;
+
+	if (ns->len * 2 >= ns->cap && nameset_grow(ns) != 0)
+		return -1;
+	mask = ns->cap - 1;
+	idx = (size_t)name_hash(name) & mask;
+	while (ns->slots[idx]) {
+		if (!strcmp(ns->slots[idx], name))
+			return 1;
+		idx = (idx + 1) & mask;
+	}
+	copy = strdup(name);
+	if (!copy)
+		return -1;
+	ns->slots[idx] = copy;
+	ns->len++;
+	return 0;
+}
+
+static void
+nameset_free(struct nameset *ns)
+{
+	size_t		i;
+
+	for (i = 0; i < ns->cap; i++)
+		free(ns->slots[i]);
+	free(ns->slots);
+	ns->slots = NULL;
+	ns->cap = ns->len = 0;
+}
+
+/* two names get the same key when lenient_compare() says they match */
+static char *
+lenient_key(char *key, size_t size, const char *name)
+{
+#if (sfv_lenient)
+	char		*p;
+#endif
+
+	strlcpy(key, name, size);
+#if (sfv_cleanup_lowercase)
+	strtolower(key);
+#endif
+#if (sfv_lenient)
+	for (p = key; (p = strpbrk(p, " ,.-_")); p++)
+		*p = '*';
+#endif
+	return key;
+}
+
+struct sfventry {
+	char		*key;
+	char		*fname;
+	unsigned int	crc32;
+};
+
+struct sfvmap {
+	struct sfventry	*slots;
+	size_t		cap;
+	size_t		len;
+};
+
+static int
+sfvmap_grow(struct sfvmap *m)
+{
+	size_t		new_cap, i, mask;
+	struct sfventry	*new_slots;
+
+	if (m->cap > SIZE_MAX / 2)
+		return -1;
+	new_cap = m->cap ? m->cap * 2 : 64;
+	if (new_cap > SIZE_MAX / sizeof(*new_slots))
+		return -1;
+	new_slots = calloc(new_cap, sizeof(*new_slots));
+	if (!new_slots)
+		return -1;
+	mask = new_cap - 1;
+	for (i = 0; i < m->cap; i++) {
+		if (m->slots[i].key) {
+			size_t idx = (size_t)name_hash(m->slots[i].key) & mask;
+
+			while (new_slots[idx].key)
+				idx = (idx + 1) & mask;
+			new_slots[idx] = m->slots[i];
+		}
+	}
+	free(m->slots);
+	m->slots = new_slots;
+	m->cap = new_cap;
+	return 0;
+}
+
+static int
+sfvmap_put(struct sfvmap *m, const char *key, const char *fname, unsigned int crc32)
+{
+	size_t		mask, idx;
+	char		*kcopy, *fcopy;
+
+	if (m->len * 2 >= m->cap && sfvmap_grow(m) != 0)
+		return -1;
+	mask = m->cap - 1;
+	idx = (size_t)name_hash(key) & mask;
+	while (m->slots[idx].key) {
+		if (!strcmp(m->slots[idx].key, key)) {
+			fcopy = strdup(fname);
+			if (!fcopy)
+				return -1;
+			free(m->slots[idx].fname);
+			m->slots[idx].fname = fcopy;
+			m->slots[idx].crc32 = crc32;
+			return 0;
+		}
+		idx = (idx + 1) & mask;
+	}
+	kcopy = strdup(key);
+	fcopy = kcopy ? strdup(fname) : NULL;
+	if (!kcopy || !fcopy) {
+		free(kcopy);
+		free(fcopy);
+		return -1;
+	}
+	m->slots[idx].key = kcopy;
+	m->slots[idx].fname = fcopy;
+	m->slots[idx].crc32 = crc32;
+	m->len++;
+	return 0;
+}
+
+static const struct sfventry *
+sfvmap_get(const struct sfvmap *m, const char *key)
+{
+	size_t		mask, idx;
+
+	if (!m->cap)
+		return NULL;
+	mask = m->cap - 1;
+	idx = (size_t)name_hash(key) & mask;
+	while (m->slots[idx].key) {
+		if (!strcmp(m->slots[idx].key, key))
+			return &m->slots[idx];
+		idx = (idx + 1) & mask;
+	}
+	return NULL;
+}
+
+static void
+sfvmap_free(struct sfvmap *m)
+{
+	size_t		i;
+
+	for (i = 0; i < m->cap; i++) {
+		free(m->slots[i].key);
+		free(m->slots[i].fname);
+	}
+	free(m->slots);
+	m->slots = NULL;
+	m->cap = m->len = 0;
 }
 
 /*
@@ -80,7 +322,11 @@ readsfv(const char *path, struct VARS *raceI, int getfcount)
 {
 	unsigned int	crc = 0;
 	FILE		*sfvfile;
-	DIR		*dir;
+	DIR		*dir = NULL;
+	struct nameset	present = { NULL, 0, 0 };
+	int		present_ok = 1;
+	char		key[NAMEMAX + 8];
+	struct dirent	*dp;
 
 	SFVDATA		sd;
 
@@ -100,11 +346,20 @@ readsfv(const char *path, struct VARS *raceI, int getfcount)
 
 	d_log("readsfv: Reading data from sfv for (%s)\n", raceI->file.name);
 
-	dir = opendir(".");
+	if (getfcount) {
+		dir = opendir(".");
+		while (dir && present_ok && (dp = readdir(dir))) {
+			if (nameset_add(&present, lenient_key(key, sizeof(key), dp->d_name)) < 0) {
+				d_log("readsfv: out of memory indexing directory, falling back to scan\n");
+				present_ok = 0;
+			}
+		}
+	}
 
 	raceI->total.files = 0;
 
 	while (fread(&sd, sizeof(SFVDATA), 1, sfvfile)) {
+		sd.fname[NAMEMAX - 1] = '\0';
 		raceI->total.files++;
 
 		if (lenient_compare(raceI->file.name, sd.fname)) {
@@ -113,10 +368,11 @@ readsfv(const char *path, struct VARS *raceI, int getfcount)
 			strlcpy(raceI->file.unlink, sd.fname, sizeof(raceI->file.unlink));
 		}
 
-		if (getfcount && findfile(dir, sd.fname))
+		if (getfcount && (present_ok ? nameset_has(&present, lenient_key(key, sizeof(key), sd.fname)) : (findfile(dir, sd.fname) != NULL)))
 			raceI->total.files_missing--;
 	}
 
+	nameset_free(&present);
 	if (dir)
 		closedir(dir);
 	fclose(sfvfile);
@@ -153,8 +409,12 @@ get_first_filename_from_sfvdata(const char *sfvdatafile)
 	}
 	fclose(sfvfile);
 
-	firstfile = ng_malloc((strlen(sd.fname) + 1), 0, 1);
-	strcpy(firstfile, sd.fname);
+	sd.fname[NAMEMAX - 1] = '\0';
+	{
+		size_t len = strlen(sd.fname) + 1;
+		firstfile = ng_malloc(len, 0, 1);
+		memcpy(firstfile, sd.fname, len);
+	}
 
 	return firstfile;
 }
@@ -195,8 +455,12 @@ update_sfvdata(const char *path, const char *fname, const unsigned int crc)
 void
 delete_sfv(const char *path, struct VARS *raceI)
 {
-	char		*f = 0, missing_fname[NAME_MAX];
+	char		missing_fname[NAMEMAX + 8], key[NAMEMAX + 8];
 	FILE		*sfvfile;
+	DIR		*dir;
+	struct dirent	*dp;
+	struct nameset	targets = { NULL, 0, 0 };
+	int		targets_ok = 1;
 
 	SFVDATA		sd;
 
@@ -207,14 +471,41 @@ delete_sfv(const char *path, struct VARS *raceI)
 	}
 
 	while (fread(&sd, sizeof(SFVDATA), 1, sfvfile)) {
-		safe_snprintf(missing_fname, NAME_MAX, "%s-missing", sd.fname);
-		if ((f = findfilename(missing_fname, f, raceI)))
-                {
-			if (unlink(missing_fname) < 0)
-                            d_log("delete_sfv: Couldn't unlink missing-indicator '%s': %s\n", missing_fname, strerror(errno));
-                }
+		sd.fname[NAMEMAX - 1] = '\0';
+		snprintf(missing_fname, sizeof(missing_fname), "%s-missing", sd.fname);
+		strtolower(missing_fname);
+		if (targets_ok && nameset_add(&targets, missing_fname) < 0) {
+			d_log("delete_sfv: out of memory indexing missing markers, falling back\n");
+			targets_ok = 0;
+		}
 	}
-	ng_free(f);
+
+	if (targets_ok) {
+		if ((dir = opendir(".")) != NULL) {
+			while ((dp = readdir(dir))) {
+				strlcpy(key, dp->d_name, sizeof(key));
+				strtolower(key);
+				if (nameset_has(&targets, key) && unlink(dp->d_name) < 0)
+					d_log("delete_sfv: Couldn't unlink missing-indicator '%s': %s\n", dp->d_name, strerror(errno));
+			}
+			closedir(dir);
+		}
+	} else {
+		char *f = NULL;
+
+		rewind(sfvfile);
+		while (fread(&sd, sizeof(SFVDATA), 1, sfvfile)) {
+			sd.fname[NAMEMAX - 1] = '\0';
+			snprintf(missing_fname, sizeof(missing_fname), "%s-missing", sd.fname);
+			if ((f = findfilename(missing_fname, f, raceI))) {
+				if (unlink(f) < 0)
+					d_log("delete_sfv: Couldn't unlink missing-indicator '%s': %s\n", f, strerror(errno));
+			}
+		}
+		ng_free(f);
+	}
+
+	nameset_free(&targets);
 	fclose(sfvfile);
 }
 
@@ -248,8 +539,12 @@ read_write_leader(const char *path, struct VARS *raceI, struct USERINFO *userI)
 	if (sb.st_size == 0) {
 		*raceI->misc.old_leader = '\0';
 	} else {
-		if (read(fd, &raceI->misc.old_leader, 24) == -1) {
+		ssize_t nread = read(fd, &raceI->misc.old_leader, 24);
+		if (nread == -1) {
 			d_log("read_write_leader: read() failed: %s\n", strerror(errno));
+		} else if (nread == 24 && sb.st_size >= 24 && memcmp(raceI->misc.old_leader, userI->name, 24) == 0) {
+			close(fd);
+			return;
 		}
 		lseek(fd, 0L, SEEK_SET);
 	}
@@ -259,6 +554,45 @@ read_write_leader(const char *path, struct VARS *raceI, struct USERINFO *userI)
 
 	close(fd);
 }
+
+#if (sfv_lenient || sfv_cleanup_lowercase)
+static void
+unlink_missing_indexed(const char *s, const struct sfvmap *markers)
+{
+	char		missing[NAMEMAX + 8], bad[NAMEMAX + 4], key[NAMEMAX + 8];
+	int		need_missing, need_bad;
+	const struct sfventry *e;
+
+	snprintf(missing, sizeof(missing), "%s-missing", s);
+	need_missing = (unlink(missing) != 0);
+#if (sfv_cleanup_lowercase)
+	if (need_missing) {
+		strtolower(missing);
+		need_missing = (unlink(missing) != 0);
+	}
+#endif
+
+	snprintf(bad, sizeof(bad), "%s.bad", s);
+	need_bad = (unlink(bad) != 0);
+#if (sfv_cleanup_lowercase)
+	if (need_bad) {
+		strtolower(bad);
+		need_bad = (unlink(bad) != 0);
+	}
+#endif
+
+	if (need_missing && markers->len) {
+		e = sfvmap_get(markers, lenient_key(key, sizeof(key), missing));
+		if (e)
+			unlink(e->fname);
+	}
+	if (need_bad && markers->len) {
+		e = sfvmap_get(markers, lenient_key(key, sizeof(key), bad));
+		if (e)
+			unlink(e->fname);
+	}
+}
+#endif
 
 /*
  * Modified	: 01.16.2002 Author	: Dark0n3
@@ -270,41 +604,103 @@ read_write_leader(const char *path, struct VARS *raceI, struct USERINFO *userI)
 void
 testfiles(struct LOCATIONS *locations, struct VARS *raceI, int rstatus)
 {
-	int		fd, lret, count;
-	char		*ext, target[PATH_MAX], real_file[PATH_MAX];
-	FILE		*racefile;
+	int		fd, sfv_ok = 1, had_short = 0;
+	char		*ext, target[PATH_MAX], real_file[PATH_MAX], key[NAMEMAX + 8];
+	FILE		*sfvfile;
 	unsigned int	Tcrc;
 	struct stat	filestat;
 	time_t		timenow;
-	RACEDATA	rd;
+	RACEDATA	buf[64], *recs = NULL;
+	SFVDATA		sd;
+	struct sfvmap	sfv = { NULL, 0, 0 };
+#if (sfv_lenient || sfv_cleanup_lowercase)
+	struct sfvmap	markers = { NULL, 0, 0 };
+	int		markers_ok = 0;
+#endif
+	size_t		nrecs = 0, cap = 0, chunk_recs, rem, i, kept = 0;
 
 	/* create if it doesn't exist yet and don't truncate if it does */
 	if ((fd = open(locations->race, O_CREAT | O_RDWR, 0666)) == -1) {
-		if (errno != EEXIST) {
-			d_log("testfiles: open(%s): %s\n", locations->race, strerror(errno));
-			remove_lock(raceI);
-			exit(EXIT_FAILURE);
-		}
-	}
-	close(fd);
-
-	if (!(racefile = fopen(locations->race, "r+"))) {
-		d_log("testfiles: fopen(%s) failed\n", locations->race);
+		d_log("testfiles: open(%s): %s\n", locations->race, strerror(errno));
 		remove_lock(raceI);
 		exit(EXIT_FAILURE);
 	}
+
+	for (;;) {
+		if (read_racedata_chunk(fd, buf, 64, &chunk_recs, &rem) == -1) {
+			d_log("testfiles: read(%s): %s\n", locations->race, strerror(errno));
+			close(fd);
+			free(recs);
+			remove_lock(raceI);
+			exit(EXIT_FAILURE);
+		}
+		for (i = 0; i < chunk_recs; i++) {
+			buf[i].fname[NAMEMAX - 1] = '\0';
+			if (append_racedata(&recs, &nrecs, &cap, &buf[i]) != 0) {
+				d_log("testfiles: out of memory\n");
+				close(fd);
+				free(recs);
+				remove_lock(raceI);
+				exit(EXIT_FAILURE);
+			}
+		}
+		if (rem != 0) {
+			had_short = 1;
+			break;
+		}
+		if (chunk_recs == 0)
+			break;
+	}
+	close(fd);
 
 	strlcpy(real_file, raceI->file.name, sizeof(real_file));
 
 	if (rstatus)
 		printf("\n");
 
-	count = 0;
-	rd.status = F_NOTCHECKED;
-	while ((fread(&rd, sizeof(RACEDATA), 1, racefile))) {
+	if (nrecs > 0 && (sfvfile = fopen(locations->sfv, "r"))) {
+		raceI->misc.release_type = raceI->data_type;
+		while (fread(&sd, sizeof(SFVDATA), 1, sfvfile)) {
+			sd.fname[NAMEMAX - 1] = '\0';
+			if (sfv_ok && sfvmap_put(&sfv, lenient_key(key, sizeof(key), sd.fname), sd.fname, (unsigned int)sd.crc32) != 0) {
+				d_log("testfiles: out of memory indexing sfvdata, falling back to readsfv\n");
+				sfv_ok = 0;
+			}
+		}
+		fclose(sfvfile);
+	}
+
+#if (sfv_lenient || sfv_cleanup_lowercase)
+	if (nrecs > 0) {
+		DIR *mdir = opendir(".");
+		if (mdir) {
+			struct dirent *mdp;
+			markers_ok = 1;
+			while ((mdp = readdir(mdir))) {
+				size_t dlen = strlen(mdp->d_name);
+				if ((dlen > 8 && strcasecmp(mdp->d_name + dlen - 8, "-missing") == 0) ||
+				    (dlen > 4 && strcasecmp(mdp->d_name + dlen - 4, ".bad") == 0)) {
+					if (sfvmap_put(&markers, lenient_key(key, sizeof(key), mdp->d_name), mdp->d_name, 0) != 0) {
+						markers_ok = 0;
+						break;
+					}
+				}
+			}
+			closedir(mdir);
+		}
+	}
+#endif
+
+	for (i = 0; i < nrecs; i++) {
+		RACEDATA rd = recs[i];
+
 		if (update_lock(raceI, 1, 0) <= 0) {
 			d_log("testfiles: Lock is suggested removed. Will comply and exit\n");
-			fclose(racefile);
+			sfvmap_free(&sfv);
+#if (sfv_lenient || sfv_cleanup_lowercase)
+			sfvmap_free(&markers);
+#endif
+			free(recs);
 			remove_lock(raceI);
 			exit(EXIT_FAILURE);
 		}
@@ -312,8 +708,20 @@ testfiles(struct LOCATIONS *locations, struct VARS *raceI, int rstatus)
 		if (*ext == '.')
 			ext++;
 		strlcpy(raceI->file.name, rd.fname, NAME_MAX);
-		Tcrc = readsfv(locations->sfv, raceI, 0);
+		if (sfv_ok) {
+			const struct sfventry *e = sfvmap_get(&sfv, lenient_key(key, sizeof(key), rd.fname));
+
+			if (e) {
+				Tcrc = e->crc32;
+				strlcpy(raceI->file.unlink, e->fname, sizeof(raceI->file.unlink));
+			} else {
+				Tcrc = 0;
+			}
+		} else {
+			Tcrc = readsfv(locations->sfv, raceI, 0);
+		}
 		timenow = time(NULL);
+		memset(&filestat, 0, sizeof(filestat));
 		stat(rd.fname, &filestat);
 		if (fileexists(rd.fname)) {
 			d_log("testfiles: Processing %s\n", rd.fname);
@@ -346,8 +754,6 @@ testfiles(struct LOCATIONS *locations, struct VARS *raceI, int rstatus)
 			rd.status = F_MISSING;
 			if (rstatus)
 				printf("File: %s MISSING!\n", rd.fname);
-			remove_from_race(locations->race, rd.fname, raceI);
-			--count;
 		}
 
 		if (rd.status == F_MISSING || rd.status == F_NOTCHECKED) {
@@ -380,23 +786,30 @@ testfiles(struct LOCATIONS *locations, struct VARS *raceI, int rstatus)
 		}
 
 		if (rd.status != F_MISSING) {
-			if ((lret = fseek(racefile, sizeof(RACEDATA) * count, SEEK_SET)) == -1) {
-				d_log("testfiles: fseek: %s\n", strerror(errno));
-				fclose(racefile);
-				remove_lock(raceI);
-				exit(EXIT_FAILURE);
+			recs[kept++] = rd;
+			if (rd.status != F_BAD && !((timenow == filestat.st_ctime) && (filestat.st_mode & 0111))) {
+#if (sfv_lenient || sfv_cleanup_lowercase)
+				if (markers_ok)
+					unlink_missing_indexed(rd.fname, &markers);
+				else
+#endif
+					unlink_missing(rd.fname);
 			}
-			if (fwrite(&rd, sizeof(RACEDATA), 1, racefile) == 0)
-				d_log("testfiles: write failed: %s\n", strerror(errno));
-
-			if (rd.status != F_BAD && !((timenow == filestat.st_ctime) && (filestat.st_mode & 0111)))
-				unlink_missing(rd.fname);
 		}
-		++count;
 	}
-	strlcpy(raceI->file.name, real_file, strlen(real_file)+1);
+
+	if (nrecs > 0 || had_short) {
+		if (rewrite_racedata(locations->race, recs, kept) != 0)
+			d_log("testfiles: rewrite(%s): %s\n", locations->race, strerror(errno));
+	}
+
+	sfvmap_free(&sfv);
+#if (sfv_lenient || sfv_cleanup_lowercase)
+	sfvmap_free(&markers);
+#endif
+	free(recs);
+	strlcpy(raceI->file.name, real_file, sizeof(raceI->file.name));
 	raceI->total.files = raceI->total.files_missing = 0;
-	fclose(racefile);
 	d_log("testfiles: finished checking\n");
 }
 
@@ -413,6 +826,7 @@ int
 copysfv(const char *source, const char *target, struct VARS *raceI)
 {
 	int		outfd, i, retval = 0;
+	FILE		*outfp = NULL;
 	short int	music, rars, video, others, type;
 
 	char		*ptr, fbuf[2048];
@@ -422,34 +836,49 @@ copysfv(const char *source, const char *target, struct VARS *raceI)
 
 	SFVDATA		sd;
 
-//#if ( sfv_dupecheck == TRUE )
-	int		skip = 0;
-	SFVDATA		tempsd;
-//#endif
+#if ( sfv_dupecheck == TRUE )
+	struct nameset	seen = { NULL, 0, 0 };		/* names already in the sfv data */
+#endif
+#if ( create_missing_files == TRUE )
+	struct nameset	present = { NULL, 0, 0 };	/* lenient keys of the files in the dir */
+	int		present_ok = 1;
+	char		key[NAMEMAX + 8], missing[NAMEMAX + 8];
+	struct dirent	*dp;
+#endif
 
 #if ( sfv_cleanup == TRUE )
 	int		tmpfd;
-	char		crctmp[16];
+	FILE		*tmpfp = NULL;
 
-	if ((tmpfd = open(".tmpsfv", O_CREAT | O_TRUNC | O_RDWR, 0644)) == -1)
+	if ((tmpfd = open(".tmpsfv", O_CREAT | O_TRUNC | O_RDWR | O_NOFOLLOW, 0644)) == -1)
 		d_log("copysfv: open(.tmpsfv): %s\n", strerror(errno));
+	else if ((tmpfp = fdopen(tmpfd, "w")) == NULL) {
+		d_log("copysfv: fdopen(.tmpsfv): %s\n", strerror(errno));
+		close(tmpfd);
+		tmpfd = -1;
+	}
 #endif
 
 	if ((insfv = fopen(source, "r")) == NULL) {
 		d_log("copysfv: fopen(%s): %s\n", source, strerror(errno));
 #if ( sfv_cleanup == TRUE )
-		close(tmpfd);
+		if (tmpfp)
+			fclose(tmpfp);
 		unlink(".tmpsfv");
 #endif
 		remove_lock(raceI);
 		exit(EXIT_FAILURE);
 	}
 
-	if ((outfd = open(target, O_CREAT | O_TRUNC | O_RDWR, 0666)) == -1) {
+	if ((outfd = open(target, O_CREAT | O_TRUNC | O_RDWR, 0666)) == -1 ||
+	    (outfp = fdopen(outfd, "wb")) == NULL) {
 		d_log("copysfv: open(%s): %s\n", target, strerror(errno));
+		if (outfd != -1)
+			close(outfd);
 		fclose(insfv);
 #if ( sfv_cleanup == TRUE )
-		close(tmpfd);
+		if (tmpfp)
+			fclose(tmpfp);
 		unlink(".tmpsfv");
 #endif
 		unlink(target);
@@ -467,14 +896,24 @@ copysfv(const char *source, const char *target, struct VARS *raceI)
 		if (dir)
 			closedir(dir);
 #if ( sfv_cleanup == TRUE )
-		close(tmpfd);
+		if (tmpfp)
+			fclose(tmpfp);
 		unlink(".tmpsfv");
 #endif
-		close(outfd);
+		fclose(outfp);
 		unlink(target);
 		remove_lock(raceI);
 		exit(EXIT_FAILURE);
 	}
+
+#if ( create_missing_files == TRUE )
+	while (dir && present_ok && (dp = readdir(dir))) {
+		if (nameset_add(&present, lenient_key(key, sizeof(key), dp->d_name)) < 0) {
+			d_log("copysfv: out of memory indexing directory, falling back to directory scan\n");
+			present_ok = 0;
+		}
+	}
+#endif
 
 	while ((fgets(fbuf, sizeof(fbuf), insfv))) {
 
@@ -487,14 +926,15 @@ copysfv(const char *source, const char *target, struct VARS *raceI)
 		if ((ptr == find_first_of(ptr, ";"))) {
 #if ( sfv_cleanup == TRUE && sfv_cleanup_comments == FALSE )
 			/* comments can be written away immediately to .tmpsfv */
-			if (write(tmpfd, ptr, strlen(ptr)) != (int)strlen(ptr))
-				d_log("copysfv: write of comment failed: %s\n", strerror(errno));
+			if (tmpfp) {
 #if (sfv_cleanup_crlf == TRUE )
-			if (write(tmpfd, "\r", 1) != 1)
-				d_log("copysfv: write of \\r failed: %s\n", strerror(errno));
+				if (fprintf(tmpfp, "%s\r\n", ptr) < 0)
+					d_log("copysfv: write of comment failed: %s\n", strerror(errno));
+#else
+				if (fprintf(tmpfp, "%s\n", ptr) < 0)
+					d_log("copysfv: write of comment failed: %s\n", strerror(errno));
 #endif
-			if (write(tmpfd, "\n", 1) != 1)
-				d_log("copysfv: write of \\n failed: %s\n", strerror(errno));
+			}
 #endif
 			/* clear comment to prevent further processing */
 			*ptr = '\0';
@@ -592,41 +1032,29 @@ copysfv(const char *source, const char *target, struct VARS *raceI)
 
 			if (!strcomp(ignored_types, ptr) && !(strcomp(allowed_types, ptr) && !matchpath(allowed_types_exemption_dirs, raceI->misc.current_path)) && !strcomp("sfv", ptr) && !strcomp("nfo", ptr)) {
 
-				skip = 0;
 #if ( sfv_dupecheck == TRUE )
-				/* read from sfvdata - no parsing; stop on error or short read */
-				/* O(n^2) per sfv - a hash set if huge sfvs ever matter */
-				lseek(outfd, 0L, SEEK_SET);
-				while (read(outfd, &tempsd, sizeof(SFVDATA)) == sizeof(SFVDATA))
-					if (!strcmp(sd.fname, tempsd.fname)) {
-						skip = 1;
-						break;
-					}
+				{
+					int dup = nameset_add(&seen, sd.fname);
 
-				lseek(outfd, 0L, SEEK_END);
-
-				if (skip)
-					continue;
+					if (dup > 0)
+						continue;
+					if (dup < 0)
+						d_log("copysfv: out of memory tracking sfv duplicates\n");
+				}
 #endif
 
 				d_log("copysfv:  File in sfv: '%s' (%x)\n", sd.fname, sd.crc32);
 
 #if ( sfv_cleanup == TRUE )
 				/* write good stuff to .tmpsfv */
-				if (tmpfd != -1) {
-					sprintf(crctmp, "%.8x", sd.crc32);
-					if (write(tmpfd, sd.fname, strlen(sd.fname)) != (int)strlen(sd.fname))
-						d_log("copysfv: write failed: %s\n", strerror(errno));
-					if (write(tmpfd, " ", 1) != 1)
-						d_log("copysfv: write failed: %s\n", strerror(errno));
-					if (write(tmpfd, crctmp, 8) != 8)
-						d_log("copysfv: write failed: %s\n", strerror(errno));
+				if (tmpfp) {
 #if (sfv_cleanup_crlf == TRUE )
-					if (write(tmpfd, "\r", 1) != 1)
+					if (fprintf(tmpfp, "%s %.8x\r\n", sd.fname, sd.crc32) < 0)
+						d_log("copysfv: write failed: %s\n", strerror(errno));
+#else
+					if (fprintf(tmpfp, "%s %.8x\n", sd.fname, sd.crc32) < 0)
 						d_log("copysfv: write failed: %s\n", strerror(errno));
 #endif
-					if (write(tmpfd, "\n", 1) != 1)
-						d_log("copysfv: write failed: %s\n", strerror(errno));
 				}
 #endif
 
@@ -640,11 +1068,20 @@ copysfv(const char *source, const char *target, struct VARS *raceI)
 					others++;
 
 #if ( create_missing_files == TRUE )
-				if (!findfile(dir, sd.fname) && !(matchpath(allowed_types_exemption_dirs, raceI->misc.current_path) && strcomp(allowed_types, ptr)))
+				if (!(present_ok ? nameset_has(&present, lenient_key(key, sizeof(key), sd.fname)) : (findfile(dir, sd.fname) != NULL)) && !(matchpath(allowed_types_exemption_dirs, raceI->misc.current_path) && strcomp(allowed_types, ptr))) {
 					create_missing(sd.fname);
+					/* a later line may name the marker itself */
+					if (present_ok) {
+						snprintf(missing, sizeof(missing), "%s-missing", sd.fname);
+						if (nameset_add(&present, lenient_key(key, sizeof(key), missing)) < 0) {
+							d_log("copysfv: out of memory tracking missing marker, falling back to directory scan\n");
+							present_ok = 0;
+						}
+					}
+				}
 #endif
 
-				if (write(outfd, &sd, sizeof(SFVDATA)) != sizeof(SFVDATA))
+				if (fwrite(&sd, sizeof(SFVDATA), 1, outfp) != 1)
 					d_log("copysfv: write failed: %s\n", strerror(errno));
 			}
 		}
@@ -666,7 +1103,7 @@ copysfv(const char *source, const char *target, struct VARS *raceI)
 END:
 #endif
 #if ( sfv_cleanup == TRUE )
-	if (tmpfd != -1) {
+	if (tmpfp) {
 		/* Rewrite <source> in place instead of rename()ing .tmpsfv over
 		 * it: the inode must survive, since the ftpd may still hold an fd
 		 * on it (fluffer stamps the owner xattr through that fd after we
@@ -686,6 +1123,7 @@ END:
 			d_log("copysfv: %s is not a plain single-link file (or changed) - sfv left uncleaned\n", source);
 			close(srcfd);
 		} else {
+			fflush(tmpfp);
 			lseek(tmpfd, 0, SEEK_SET);
 			while ((n = read(tmpfd, fbuf, sizeof(fbuf))) > 0)
 				if (write(srcfd, fbuf, n) != n) {
@@ -694,14 +1132,20 @@ END:
 				}
 			close(srcfd);
 		}
-		close(tmpfd);
+		fclose(tmpfp);
 		unlink(".tmpsfv");
 	}
 #endif
 
+#if ( sfv_dupecheck == TRUE )
+	nameset_free(&seen);
+#endif
+#if ( create_missing_files == TRUE )
+	nameset_free(&present);
+#endif
 	if (dir)
 		closedir(dir);
-	close(outfd);
+	fclose(outfp);
 	fclose(insfv);
 	if (update_lock(raceI, 1, type) <= 0) {
 		d_log("copysfv: Lock is suggested removed. Will comply and exit\n");
@@ -710,6 +1154,16 @@ END:
 	}
 	raceI->data_type = type;
 	return retval;
+}
+
+static int
+index_cmp(const void *a, const void *b)
+{
+	const char *const *sa = a;
+	const char *const *sb = b;
+	int		d = strcasecmp(*sa, *sb);
+
+	return d ? d : strcmp(*sa, *sb);
 }
 
 /*
@@ -723,11 +1177,8 @@ create_indexfile(const char *racefile, struct VARS *raceI, char *f)
 {
 	int		fd;
 	FILE		*r;
-	int		l, n, m, c;
-	int		pos[raceI->total.files],
-			t_pos[raceI->total.files];
-	char		fname[raceI->total.files][NAME_MAX];
-
+	size_t		i, c = 0, cap = 0;
+	char		**fnames = NULL;
 	RACEDATA	rd;
 
 	if ((fd = open(racefile, O_RDONLY)) == -1) {
@@ -744,36 +1195,64 @@ create_indexfile(const char *racefile, struct VARS *raceI, char *f)
 	}
 
 	/* Read filenames from race file */
-	c = 0;
 	while (read(fd, &rd, sizeof(RACEDATA)) == sizeof(RACEDATA)) {
 		if (rd.status == F_CHECKED) {
-			strlcpy(fname[c], rd.fname, NAME_MAX);
-			t_pos[c] = 0;
-			c++;
+			const char	*nul = memchr(rd.fname, '\0', sizeof(rd.fname));
+			size_t		len = nul ? (size_t)(nul - rd.fname) : sizeof(rd.fname);
+			char		*copy;
+
+			if (len >= NAME_MAX)
+				len = NAME_MAX - 1;
+			if (c == cap) {
+				size_t	new_cap;
+				char	**grown;
+
+				if (cap > SIZE_MAX / 2) {
+					d_log("create_indexfile: too many entries\n");
+					goto out_err;
+				}
+				new_cap = cap ? cap * 2 : 64;
+				if (new_cap > SIZE_MAX / sizeof(*grown)) {
+					d_log("create_indexfile: too many entries\n");
+					goto out_err;
+				}
+				grown = realloc(fnames, new_cap * sizeof(*grown));
+				if (!grown) {
+					d_log("create_indexfile: out of memory\n");
+					goto out_err;
+				}
+				fnames = grown;
+				cap = new_cap;
+			}
+			copy = malloc(len + 1);
+			if (!copy) {
+				d_log("create_indexfile: out of memory\n");
+				goto out_err;
+			}
+			memcpy(copy, rd.fname, len);
+			copy[len] = '\0';
+			fnames[c++] = copy;
 		}
 	}
 	close(fd);
+	fd = -1;
 
-	/* Sort with cache */
-	for (n = 0; n < c; n++) {
-		m = t_pos[n];
-		for (l = n + 1; l < c; l++) {
-			if (strcasecmp(fname[l], fname[n]) < 0)
-				m++;
-			else
-				t_pos[l]++;
-		}
-		pos[m] = n;
-	}
+	if (c > 1)
+		qsort(fnames, c, sizeof(*fnames), index_cmp);
 
 	/* Write to file and free memory */
 	if ((r = fopen(f, "w"))) {
-		for (n = 0; n < c; n++) {
-			m = pos[n];
-			fprintf(r, "%s\n", fname[m]);
-		}
+		for (i = 0; i < c; i++)
+			fprintf(r, "%s\n", fnames[i]);
 		fclose(r);
 	}
+
+out_err:
+	if (fd != -1)
+		close(fd);
+	for (i = 0; i < c; i++)
+		free(fnames[i]);
+	free(fnames);
 }
 
 /*
@@ -813,6 +1292,95 @@ clear_file(const char *path, char *f)
 }
 
 /*
+ * Read up to max_recs complete RACEDATA records into buf.
+ * Sets *out_recs to the number of complete records read and *out_rem to any
+ * trailing partial bytes at EOF. Returns 0 on success, -1 on read error.
+ */
+static int
+read_racedata_chunk(int fd, RACEDATA *buf, size_t max_recs, size_t *out_recs, size_t *out_rem)
+{
+	unsigned char	*p = (unsigned char *)buf;
+	size_t		want = max_recs * sizeof(RACEDATA);
+	size_t		got = 0;
+
+	while (got < want) {
+		ssize_t r = read(fd, p + got, want - got);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (r == 0)
+			break;
+		got += (size_t)r;
+	}
+	*out_recs = got / sizeof(RACEDATA);
+	*out_rem = got % sizeof(RACEDATA);
+	return 0;
+}
+
+static int
+append_racedata(RACEDATA **arr, size_t *len, size_t *cap, const RACEDATA *rd)
+{
+	if (*len == *cap) {
+		size_t		new_cap;
+		RACEDATA	*grown;
+
+		if (*cap > SIZE_MAX / 2)
+			return -1;
+		new_cap = *cap ? *cap * 2 : 64;
+		if (new_cap > SIZE_MAX / sizeof(*grown))
+			return -1;
+		grown = realloc(*arr, new_cap * sizeof(*grown));
+		if (!grown)
+			return -1;
+		*arr = grown;
+		*cap = new_cap;
+	}
+	(*arr)[(*len)++] = *rd;
+	return 0;
+}
+
+static int
+rewrite_racedata(const char *path, const RACEDATA *recs, size_t count)
+{
+	char			tmppath[PATH_MAX];
+	const unsigned char	*p = (const unsigned char *)recs;
+	size_t			left = count * sizeof(RACEDATA);
+	int			fd;
+
+	if ((size_t)snprintf(tmppath, sizeof(tmppath), "%s.tmp.%ld", path, (long)getpid()) >= sizeof(tmppath)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	if ((fd = open(tmppath, O_CREAT | O_TRUNC | O_WRONLY, 0666)) == -1)
+		return -1;
+	while (left > 0) {
+		ssize_t w = write(fd, p, left);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			unlink(tmppath);
+			return -1;
+		}
+		p += (size_t)w;
+		left -= (size_t)w;
+	}
+	if (close(fd) != 0) {
+		unlink(tmppath);
+		return -1;
+	}
+	if (rename(tmppath, path) != 0) {
+		unlink(tmppath);
+		return -1;
+	}
+	return 0;
+}
+
+/*
  * Modified	: 02.19.2002 Author	: Dark0n3
  *
  * Description	: Reads current race statistics from fixed format file.
@@ -821,9 +1389,9 @@ clear_file(const char *path, char *f)
 void
 readrace(const char *path, struct VARS *raceI, struct USERINFO **userI, struct GROUPINFO **groupI)
 {
-	int		fd, rlength = 0;
-
-	RACEDATA	rd;
+	int		fd;
+	RACEDATA	buf[64];
+	size_t		nrecs, rem, i;
 
 	if ((fd = open(path, O_RDONLY)) != -1) {
 
@@ -834,26 +1402,30 @@ readrace(const char *path, struct VARS *raceI, struct USERINFO **userI, struct G
 			exit(EXIT_FAILURE);
 		}
 
-		while ((rlength = read(fd, &rd, sizeof(RACEDATA)))) {
-			if (rlength != sizeof(RACEDATA)) {
+		for (;;) {
+			if (read_racedata_chunk(fd, buf, 64, &nrecs, &rem) == -1 || rem != 0) {
 				d_log("readrace: Agh! racedata seems to be broken!\n");
 				close(fd);
 				remove_lock(raceI);
 				exit(EXIT_FAILURE);
 			}
-			switch (rd.status) {
-				case F_NOTCHECKED:
-				case F_CHECKED:
-					updatestats(raceI, userI, groupI, rd.uname, rd.group,
-						    rd.size, (unsigned long)rd.speed, rd.start_time);
-					break;
-				case F_BAD:
-					raceI->total.files_bad++;
-					raceI->total.bad_size += rd.size;
-					break;
-				case F_NFO:
-					raceI->total.nfo_present = 1;
-					break;
+			if (nrecs == 0)
+				break;
+			for (i = 0; i < nrecs; i++) {
+				switch (buf[i].status) {
+					case F_NOTCHECKED:
+					case F_CHECKED:
+						updatestats(raceI, userI, groupI, buf[i].uname, buf[i].group,
+							    buf[i].size, (unsigned long)buf[i].speed, buf[i].start_time);
+						break;
+					case F_BAD:
+						raceI->total.files_bad++;
+						raceI->total.bad_size += buf[i].size;
+						break;
+					case F_NFO:
+						raceI->total.nfo_present = 1;
+						break;
+				}
 			}
 		}
 		close(fd);
@@ -868,9 +1440,9 @@ readrace(const char *path, struct VARS *raceI, struct USERINFO **userI, struct G
 void
 writerace(const char *path, struct VARS *raceI, unsigned int crc, unsigned char status)
 {
-	int		fd, count, ret;
-
-	RACEDATA	rd;
+	int		fd, found = 0;
+	size_t		count = 0, nrecs, rem, i;
+	RACEDATA	buf[64], rd;
 
 	d_log("writerace: writing racedata to file %s\n", path);
 	/* create file if it doesn't exist */
@@ -890,28 +1462,34 @@ writerace(const char *path, struct VARS *raceI, unsigned int crc, unsigned char 
 	}
 
 	/* find an existing entry that we will overwrite */
-	count = 0;
-	while ((ret = read(fd, &rd, sizeof(RACEDATA)))) {
-		if (ret == -1) {
+	for (;;) {
+		if (read_racedata_chunk(fd, buf, 64, &nrecs, &rem) == -1) {
 			d_log("writerace: read(%s): %s\n", path, strerror(errno));
 			close(fd);
 			remove_lock(raceI);
 			exit(EXIT_FAILURE);
 		}
-		if (ret != sizeof(RACEDATA)) {
-			d_log("writerace: short record at %d, realigning\n", count);
-			lseek(fd, sizeof(RACEDATA) * count, SEEK_SET);
-			break;
-		}
+		for (i = 0; i < nrecs; i++) {
 #if (sfv_cleanup_lowercase)
-		if (strncasecmp(rd.fname, raceI->file.name, NAME_MAX) == 0) {
+			if (strncasecmp(buf[i].fname, raceI->file.name, NAME_MAX) == 0) {
 #else
-		if (strncmp(rd.fname, raceI->file.name, NAME_MAX) == 0) {
+			if (strncmp(buf[i].fname, raceI->file.name, NAME_MAX) == 0) {
 #endif
-			lseek(fd, sizeof(RACEDATA) * count, SEEK_SET);
+				lseek(fd, (off_t)(sizeof(RACEDATA) * count), SEEK_SET);
+				found = 1;
+				break;
+			}
+			count++;
+		}
+		if (found)
+			break;
+		if (rem != 0) {
+			d_log("writerace: short record at %zu, realigning\n", count);
+			lseek(fd, (off_t)(sizeof(RACEDATA) * count), SEEK_SET);
 			break;
 		}
-		count++;
+		if (nrecs == 0)
+			break;
 	}
 
 	bzero(&rd, sizeof(RACEDATA));
@@ -931,96 +1509,277 @@ writerace(const char *path, struct VARS *raceI, unsigned int crc, unsigned char 
 	close(fd);
 }
 
+static void
+accumulate_racedata(const RACEDATA *r, struct VARS *raceI, struct USERINFO **userI, struct GROUPINFO **groupI)
+{
+	switch (r->status) {
+		case F_NOTCHECKED:
+		case F_CHECKED:
+			updatestats(raceI, userI, groupI, (char *)r->uname, (char *)r->group,
+				    r->size, (unsigned long)r->speed, r->start_time);
+			break;
+		case F_BAD:
+			raceI->total.files_bad++;
+			raceI->total.bad_size += r->size;
+			break;
+		case F_NFO:
+			raceI->total.nfo_present = 1;
+			break;
+	}
+}
+
+void
+writerace_and_read(const char *path, struct VARS *raceI, struct USERINFO **userI, struct GROUPINFO **groupI, unsigned int crc, unsigned char status)
+{
+	int		fd, found = 0;
+	size_t		count = 0, nrecs, rem, i;
+	RACEDATA	buf[64], rd;
+
+	d_log("writerace_and_read: writing and reading racedata %s\n", path);
+	if ((fd = open(path, O_CREAT | O_RDWR, 0666)) == -1) {
+		if (errno != EEXIST) {
+			d_log("writerace_and_read: open(%s): %s\n", path, strerror(errno));
+			remove_lock(raceI);
+			exit(EXIT_FAILURE);
+		}
+	}
+
+	if (update_lock(raceI, 1, 0) <= 0) {
+		d_log("writerace_and_read: Lock is suggested removed. Will comply and exit\n");
+		close(fd);
+		remove_lock(raceI);
+		exit(EXIT_FAILURE);
+	}
+
+	bzero(&rd, sizeof(RACEDATA));
+	rd.status = status;
+	rd.crc32 = crc;
+	strlcpy(rd.fname, raceI->file.name, NAMEMAX);
+	strlcpy(rd.uname, raceI->user.name, 24);
+	strlcpy(rd.group, raceI->user.group, 24);
+	rd.size = raceI->file.size;
+	rd.speed = raceI->file.speed;
+	rd.start_time = raceI->total.start_time;
+
+	for (;;) {
+		if (read_racedata_chunk(fd, buf, 64, &nrecs, &rem) == -1) {
+			d_log("writerace_and_read: read(%s): %s\n", path, strerror(errno));
+			close(fd);
+			remove_lock(raceI);
+			exit(EXIT_FAILURE);
+		}
+		for (i = 0; i < nrecs; i++) {
+			if (!found &&
+#if (sfv_cleanup_lowercase)
+			    strncasecmp(buf[i].fname, raceI->file.name, NAME_MAX) == 0) {
+#else
+			    strncmp(buf[i].fname, raceI->file.name, NAME_MAX) == 0) {
+#endif
+				if (pwrite(fd, &rd, sizeof(RACEDATA), (off_t)(sizeof(RACEDATA) * count)) != sizeof(RACEDATA))
+					d_log("writerace_and_read: pwrite failed: %s\n", strerror(errno));
+				accumulate_racedata(&rd, raceI, userI, groupI);
+				found = 1;
+			} else {
+				accumulate_racedata(&buf[i], raceI, userI, groupI);
+			}
+			count++;
+		}
+		if (rem != 0) {
+			d_log("writerace_and_read: short record at %zu, realigning\n", count);
+			if (!found) {
+				if (pwrite(fd, &rd, sizeof(RACEDATA), (off_t)(sizeof(RACEDATA) * count)) != sizeof(RACEDATA))
+					d_log("writerace_and_read: pwrite failed: %s\n", strerror(errno));
+				accumulate_racedata(&rd, raceI, userI, groupI);
+				found = 1;
+			}
+			break;
+		}
+		if (nrecs == 0)
+			break;
+	}
+
+	if (!found) {
+		if (pwrite(fd, &rd, sizeof(RACEDATA), (off_t)(sizeof(RACEDATA) * count)) != sizeof(RACEDATA))
+			d_log("writerace_and_read: pwrite failed: %s\n", strerror(errno));
+		accumulate_racedata(&rd, raceI, userI, groupI);
+	}
+
+	close(fd);
+}
+
 /* remove file entry from racedata file */
 void
 remove_from_race(const char *path, const char *f, struct VARS *raceI)
 {
-	int		fd, i, max;
+	int		fd, dirty = 0;
+	size_t		nrecs, rem, i, kept = 0, cap = 0;
+	RACEDATA	buf[64], *tmprd = NULL;
 
-	RACEDATA	rd, *tmprd = 0;
-
+	(void)raceI;
 	if ((fd = open(path, O_RDONLY)) == -1) {
 		d_log("remove_from_race: open(%s): %s\n", path, strerror(errno));
 		return;
 	}
 
-	for (i = 0; (read(fd, &rd, sizeof(RACEDATA)) == sizeof(RACEDATA));) {
-#if (sfv_cleanup_lowercase)
-		if (strcasecmp(rd.fname, f) != 0) {
-#else
-		if (strcmp(rd.fname, f) != 0) {
-#endif
-			tmprd = ng_realloc(tmprd, sizeof(RACEDATA)*(i+1), 0, 1, raceI, 0);
-			memcpy(&tmprd[i], &rd, sizeof(RACEDATA));
-			i++;
+	for (;;) {
+		if (read_racedata_chunk(fd, buf, 64, &nrecs, &rem) == -1) {
+			d_log("remove_from_race: read(%s): %s\n", path, strerror(errno));
+			close(fd);
+			free(tmprd);
+			return;
 		}
+		for (i = 0; i < nrecs; i++) {
+			buf[i].fname[NAMEMAX - 1] = '\0';
+#if (sfv_cleanup_lowercase)
+			if (strcasecmp(buf[i].fname, f) == 0) {
+#else
+			if (strcmp(buf[i].fname, f) == 0) {
+#endif
+				dirty = 1;
+				continue;
+			}
+			if (append_racedata(&tmprd, &kept, &cap, &buf[i]) != 0) {
+				d_log("remove_from_race: out of memory\n");
+				close(fd);
+				free(tmprd);
+				return;
+			}
+		}
+		if (rem != 0) {
+			dirty = 1;
+			break;
+		}
+		if (nrecs == 0)
+			break;
 	}
 
 	close(fd);
 
-	if ((fd = open(path, O_TRUNC | O_WRONLY)) == -1) {
-		d_log("remove_from_race: open(%s): %s\n", path, strerror(errno));
-		ng_free(tmprd);
-		return;
+	if (dirty && rewrite_racedata(path, tmprd, kept) != 0)
+		d_log("remove_from_race: rewrite(%s): %s\n", path, strerror(errno));
+
+	free(tmprd);
+}
+
+static int
+load_racedata_prefix(int fd, size_t count, RACEDATA **out, size_t *out_len, size_t *out_cap)
+{
+	size_t	bytes, got = 0;
+	char	*p;
+
+	if (count == 0)
+		return 0;
+	if (count > SIZE_MAX / sizeof(RACEDATA))
+		return -1;
+	bytes = count * sizeof(RACEDATA);
+	*out = malloc(bytes);
+	if (!*out)
+		return -1;
+	*out_cap = count;
+	p = (char *)*out;
+	while (got < bytes) {
+		ssize_t r = pread(fd, p + got, bytes - got, (off_t)got);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			free(*out);
+			*out = NULL;
+			*out_cap = 0;
+			return -1;
+		}
+		if (r == 0)
+			break;
+		got += (size_t)r;
 	}
-
-	max = i;
-	for (i = 0; i < max; i++)
-		if (write(fd, &tmprd[i], sizeof(RACEDATA)) != sizeof(RACEDATA))
-			d_log("remove_from_race: write failed: %s\n", strerror(errno));
-
-	close(fd);
-	ng_free(tmprd);
+	*out_len = got / sizeof(RACEDATA);
+	for (got = 0; got < *out_len; got++)
+		(*out)[got].fname[NAMEMAX - 1] = '\0';
+	return 0;
 }
 
 int
 verify_racedata(const char *path, struct VARS *raceI)
 {
-	int		fd, i, ret, max;
+	int		fd, dirty = 0;
+	size_t		nrecs, rem, i, kept = 0, cap = 0, clean_prefix = 0;
+	RACEDATA	buf[64], *tmprd = NULL;
 
-	RACEDATA	rd, *tmprd = 0;
-
-	if ((fd = open(path, O_RDWR, 0666)) == -1) {
+	(void)raceI;
+	if ((fd = open(path, O_RDONLY)) == -1) {
 		d_log("verify_racedata: open(%s): %s\n", path, strerror(errno));
 		return 0;
 	}
 
-	for (i = 0; (ret = read(fd, &rd, sizeof(RACEDATA))) == sizeof(RACEDATA);) {
-		d_log("  verify_racedata: Verifying %s..\n", rd.fname);
-		if (!strlen(rd.fname)) {
-			d_log("  verify_racedata: ERROR! Something is wrong with the racedata!\n");
-		} else if (fileexists(rd.fname)) {
-			tmprd = ng_realloc(tmprd, sizeof(RACEDATA)*(i+1), 0, 1, raceI, 0);
-			memcpy(&tmprd[i], &rd, sizeof(RACEDATA));
-			i++;
-		} else {
-			d_log("verify_racedata: Oops! %s is missing - removing from racedata (ret=%d)\n", rd.fname, ret);
-			create_missing(rd.fname);
+	for (;;) {
+		if (read_racedata_chunk(fd, buf, 64, &nrecs, &rem) == -1) {
+			d_log("verify_racedata: read(%s): %s\n", path, strerror(errno));
+			close(fd);
+			free(tmprd);
+			return 0;
+		}
+		for (i = 0; i < nrecs; i++) {
+			buf[i].fname[NAMEMAX - 1] = '\0';
+			d_log("  verify_racedata: Verifying %s..\n", buf[i].fname);
+			if (!buf[i].fname[0]) {
+				d_log("  verify_racedata: ERROR! Something is wrong with the racedata!\n");
+				if (!dirty) {
+					if (load_racedata_prefix(fd, clean_prefix, &tmprd, &kept, &cap) != 0) {
+						d_log("verify_racedata: out of memory\n");
+						close(fd);
+						return 0;
+					}
+					dirty = 1;
+				}
+			} else if (fileexists(buf[i].fname)) {
+				if (!dirty) {
+					clean_prefix++;
+				} else if (append_racedata(&tmprd, &kept, &cap, &buf[i]) != 0) {
+					d_log("verify_racedata: out of memory\n");
+					close(fd);
+					free(tmprd);
+					return 0;
+				}
+			} else {
+				d_log("verify_racedata: Oops! %s is missing - removing from racedata\n", buf[i].fname);
+				create_missing(buf[i].fname);
+				if (!dirty) {
+					if (load_racedata_prefix(fd, clean_prefix, &tmprd, &kept, &cap) != 0) {
+						d_log("verify_racedata: out of memory\n");
+						close(fd);
+						return 0;
+					}
+					dirty = 1;
+				}
+			}
+		}
+		if (rem != 0) {
+			d_log("verify_racedata: dropping short trailing record (%zu of %zu bytes)\n", rem, sizeof(RACEDATA));
+			if (!dirty) {
+				if (load_racedata_prefix(fd, clean_prefix, &tmprd, &kept, &cap) != 0) {
+					d_log("verify_racedata: out of memory\n");
+					close(fd);
+					return 0;
+				}
+				dirty = 1;
+			}
+			break;
+		}
+		if (nrecs == 0)
+			break;
+	}
+
+	close(fd);
+
+	if (dirty) {
+		d_log("  verify_racedata: rewrite(%s, %zu records)\n", path, kept);
+		if (rewrite_racedata(path, tmprd, kept) != 0) {
+			d_log("verify_racedata: rewrite(%s): %s\n", path, strerror(errno));
+			free(tmprd);
+			return 0;
 		}
 	}
-	if (ret > 0)
-		d_log("verify_racedata: dropping short trailing record (%d of %zu bytes)\n", ret, sizeof(RACEDATA));
 
-	close(fd);
-
-	if ((fd = open(path, O_TRUNC | O_WRONLY)) == -1) {
-		d_log("verify_racedata: open(%s): %s\n", path, strerror(errno));
-		ng_free(tmprd);
-		return 0;
-	}
-
-	max = i;
-	d_log("  verify_racedata: write(%s)\n", path);
-	for (i = 0; i < max; i++) {
-		d_log("  verify_racedata: write (%i)\n", i);
-		if (write(fd, &tmprd[i], sizeof(RACEDATA)) != sizeof(RACEDATA))
-			d_log("remove_from_race: write failed: %s\n", strerror(errno));
-		d_log("  verify_racedata: write (%i) done.\n", i);
-	}
-	close(fd);
-	d_log("  verify_racedata: write(%s) done.\n", path);
-	ng_free(tmprd);
-
+	free(tmprd);
 	return 1;
 }
 
@@ -1174,7 +1933,7 @@ create_lock(struct VARS *raceI, const char *path, unsigned int progtype, unsigne
 		hd.data_pid = 0;
 	}
 
-	if (force_lock == 2) {
+	if (force_lock == 2 && hd.data_in_use == PROGTYPE_RESCAN) {
 		d_log_ext("create_lock", "unlock forced.\n");
 	} else if (hd.data_in_use) {
 		d_log_ext("create_lock", "lock is currently active by %d.\n", hd.data_pid);
@@ -1356,7 +2115,7 @@ update_lock(struct VARS *raceI, unsigned int counter, unsigned int datatype)
 		return -1;
 	}
 
-	if (!counter && !hd.data_in_use) {
+	if (!counter && hd.data_in_use != PROGTYPE_RESCAN) {
 		close(fd);
 		return 0;
 	}
@@ -1707,6 +2466,10 @@ check_zipfile(const char *dirname, const char *zipfile, int do_nfo)
 	time_t          t = 0;
 	char           *ext;
 #endif
+#if (zip_clean)
+	char		**banned_names = NULL;
+	size_t		 banned_len = 0, banned_cap = 0, bi;
+#endif
 	DIR            *dir;
 	struct dirent  *dp;
 
@@ -1735,15 +2498,18 @@ check_zipfile(const char *dirname, const char *zipfile, int do_nfo)
 		}
 #if (zip_clean)
 		if (filebanned_match(dp->d_name)) {
+			char *copy;
 			d_log("check_zipfile: banned file detected: %s\n", dp->d_name);
-			if (!fileexists(zip_bin))
-				d_log("check_zipfile: ERROR! Not able to remove banned file from zip - zip_bin (%s) does not exist!\n", zip_bin);
-			else {
-				char *zip_args[] = { zip_bin, "-qqd", (char *)zipfile, "--", dp->d_name, NULL };
-
-				if (execute_argv(zip_args))
-					d_log("check_zipfile: Failed to remove banned (%s) file from zip.\n", dp->d_name);
+			if (banned_len == banned_cap) {
+				size_t ncap = banned_cap ? banned_cap * 2 : 16;
+				char **nb = realloc(banned_names, ncap * sizeof(*nb));
+				if (nb) {
+					banned_names = nb;
+					banned_cap = ncap;
+				}
 			}
+			if (banned_len < banned_cap && (copy = strdup(dp->d_name)))
+				banned_names[banned_len++] = copy;
 			continue;
 		}
 #endif
@@ -1763,6 +2529,38 @@ check_zipfile(const char *dirname, const char *zipfile, int do_nfo)
 		}
 #endif
 	}
+#if (zip_clean)
+	if (banned_len > 0) {
+		if (!fileexists(zip_bin)) {
+			d_log("check_zipfile: ERROR! Not able to remove banned file from zip - zip_bin (%s) does not exist!\n", zip_bin);
+		} else {
+			char zfn[NAME_MAX + 3];
+			char *zip_args[4 + 64 + 1];
+
+			/* "./" keeps a name such as -foo.zip from being read as options */
+			snprintf(zfn, sizeof(zfn), "./%s", zipfile);
+			for (bi = 0; bi < banned_len; ) {
+				size_t chunk = banned_len - bi;
+				size_t j;
+				if (chunk > 64)
+					chunk = 64;
+				zip_args[0] = zip_bin;
+				zip_args[1] = "-qqd";
+				zip_args[2] = zfn;
+				zip_args[3] = "--";
+				for (j = 0; j < chunk; j++)
+					zip_args[4 + j] = banned_names[bi + j];
+				zip_args[4 + chunk] = NULL;
+				if (execute_argv(zip_args))
+					d_log("check_zipfile: Failed to remove banned file(s) from zip.\n");
+				bi += chunk;
+			}
+		}
+		for (bi = 0; bi < banned_len; bi++)
+			free(banned_names[bi]);
+		free(banned_names);
+	}
+#endif
 #if (extract_nfo)
 	if (have_nfo) {
 		if (!do_nfo) {
@@ -2009,4 +2807,278 @@ parse_sfv(char *sfvfile, GLOBAL *g, DIR *dir) {
 	}
 
 	return 0;
+}
+
+/* Single-pass removal of a file entry from racedata (returns 1 if removed, 0 otherwise) */
+int
+race_delete_entry(const char *path, const char *f)
+{
+	int		fd, dirty = 0, removed = 0;
+	size_t		nrecs, rem, i, kept = 0, cap = 0;
+	RACEDATA	buf[64], *tmprd = NULL;
+
+	if ((fd = open(path, O_RDONLY)) == -1) {
+		d_log("race_delete_entry: open(%s): %s\n", path, strerror(errno));
+		return 0;
+	}
+
+	for (;;) {
+		if (read_racedata_chunk(fd, buf, 64, &nrecs, &rem) == -1) {
+			d_log("race_delete_entry: read(%s): %s\n", path, strerror(errno));
+			close(fd);
+			free(tmprd);
+			return 0;
+		}
+		for (i = 0; i < nrecs; i++) {
+			buf[i].fname[NAMEMAX - 1] = '\0';
+#if (sfv_cleanup_lowercase)
+			if (strcasecmp(buf[i].fname, f) == 0) {
+#else
+			if (strcmp(buf[i].fname, f) == 0) {
+#endif
+				dirty = 1;
+				removed = 1;
+				continue;
+			}
+			if (append_racedata(&tmprd, &kept, &cap, &buf[i]) != 0) {
+				d_log("race_delete_entry: out of memory\n");
+				close(fd);
+				free(tmprd);
+				return 0;
+			}
+		}
+		if (rem != 0) {
+			dirty = 1;
+			break;
+		}
+		if (nrecs == 0)
+			break;
+	}
+
+	close(fd);
+
+	if (dirty && rewrite_racedata(path, tmprd, kept) != 0)
+		d_log("race_delete_entry: rewrite(%s): %s\n", path, strerror(errno));
+
+	free(tmprd);
+	return removed;
+}
+
+struct race_batch {
+	RACEDATA	*recs;
+	size_t		 len;
+	size_t		 cap;
+	struct sfvmap	 idx;	/* key (exact or lowercase fname) -> crc32 holds record index */
+	int		 dirty;
+};
+
+static char *
+race_batch_key(char *key, size_t size, const char *name)
+{
+	strlcpy(key, name, size);
+#if (sfv_cleanup_lowercase)
+	strtolower(key);
+#endif
+	return key;
+}
+
+struct race_batch *
+race_batch_open(const char *path)
+{
+	struct race_batch *rb;
+	int fd;
+	RACEDATA buf[64];
+	char key[NAMEMAX + 2];
+	size_t nrecs, rem, i;
+
+	rb = calloc(1, sizeof(*rb));
+	if (!rb)
+		return NULL;
+	if (!path || (fd = open(path, O_RDONLY)) == -1)
+		return rb;
+
+	for (;;) {
+		if (read_racedata_chunk(fd, buf, 64, &nrecs, &rem) == -1)
+			break;
+		for (i = 0; i < nrecs; i++) {
+			size_t pos = rb->len;
+			buf[i].fname[NAMEMAX - 1] = '\0';
+			if (append_racedata(&rb->recs, &rb->len, &rb->cap, &buf[i]) != 0) {
+				close(fd);
+				race_batch_free(rb);
+				return NULL;
+			}
+			if (sfvmap_put(&rb->idx, race_batch_key(key, sizeof(key), buf[i].fname), buf[i].fname, (unsigned int)pos) != 0) {
+				close(fd);
+				race_batch_free(rb);
+				return NULL;
+			}
+		}
+		if (rem != 0) {
+			rb->dirty = 1;
+			break;
+		}
+		if (nrecs == 0)
+			break;
+	}
+	close(fd);
+	return rb;
+}
+
+int
+race_batch_has(const struct race_batch *rb, const char *fname)
+{
+	char key[NAMEMAX + 2];
+	const struct sfventry *e;
+
+	if (!rb || !fname)
+		return 0;
+	e = sfvmap_get(&rb->idx, race_batch_key(key, sizeof(key), fname));
+	if (!e || e->crc32 >= rb->len)
+		return 0;
+	return (rb->recs[e->crc32].status == F_CHECKED &&
+		strncmp(rb->recs[e->crc32].fname, fname, NAME_MAX) == 0) ? 1 : 0;
+}
+
+void
+race_batch_put(struct race_batch *rb, const struct VARS *raceI, unsigned int crc, unsigned char status)
+{
+	RACEDATA rd;
+	char key[NAMEMAX + 2];
+	const struct sfventry *e;
+
+	if (!rb)
+		return;
+	bzero(&rd, sizeof(rd));
+	rd.status = status;
+	rd.crc32 = crc;
+	strlcpy(rd.fname, raceI->file.name, NAMEMAX);
+	strlcpy(rd.uname, raceI->user.name, 24);
+	strlcpy(rd.group, raceI->user.group, 24);
+	rd.size = raceI->file.size;
+	rd.speed = raceI->file.speed;
+	rd.start_time = raceI->total.start_time;
+
+	race_batch_key(key, sizeof(key), rd.fname);
+	e = sfvmap_get(&rb->idx, key);
+	if (e && e->crc32 < rb->len) {
+		rb->recs[e->crc32] = rd;
+		rb->dirty = 1;
+		return;
+	}
+	if (append_racedata(&rb->recs, &rb->len, &rb->cap, &rd) == 0) {
+		sfvmap_put(&rb->idx, key, rd.fname, (unsigned int)(rb->len - 1));
+		rb->dirty = 1;
+	}
+}
+
+int
+race_batch_flush(struct race_batch *rb, const char *path)
+{
+	if (!rb || !path || !rb->dirty)
+		return 0;
+	if (rewrite_racedata(path, rb->recs, rb->len) != 0)
+		return -1;
+	rb->dirty = 0;
+	return 0;
+}
+
+void
+race_batch_free(struct race_batch *rb)
+{
+	if (!rb)
+		return;
+	sfvmap_free(&rb->idx);
+	free(rb->recs);
+	free(rb);
+}
+
+struct dir_markers {
+	struct sfvmap map;
+};
+
+struct dir_markers *
+dir_markers_scan(void)
+{
+	struct dir_markers *dm;
+	DIR *dir;
+	struct dirent *dp;
+	char key[NAMEMAX + 8];
+
+	dm = calloc(1, sizeof(*dm));
+	if (!dm)
+		return NULL;
+	dir = opendir(".");
+	if (!dir) {
+		free(dm);
+		return NULL;
+	}
+	while ((dp = readdir(dir))) {
+		size_t dlen = strlen(dp->d_name);
+		if ((dlen > 8 && strcasecmp(dp->d_name + dlen - 8, "-missing") == 0) ||
+		    (dlen > 4 && strcasecmp(dp->d_name + dlen - 4, ".bad") == 0)) {
+			if (sfvmap_put(&dm->map, lenient_key(key, sizeof(key), dp->d_name), dp->d_name, 0) != 0) {
+				closedir(dir);
+				dir_markers_free(dm);
+				return NULL;
+			}
+		}
+	}
+	closedir(dir);
+	return dm;
+}
+
+void
+dir_markers_unlink(const struct dir_markers *dm, const char *s)
+{
+	char missing[NAMEMAX + 8], bad[NAMEMAX + 4], key[NAMEMAX + 8];
+	int need_missing, need_bad;
+	const struct sfventry *e;
+
+	if (!dm) {
+		unlink_missing((char *)s);
+		return;
+	}
+	snprintf(missing, sizeof(missing), "%s-missing", s);
+	need_missing = (unlink(missing) != 0);
+#if (sfv_cleanup_lowercase)
+	if (need_missing) {
+		strtolower(missing);
+		need_missing = (unlink(missing) != 0);
+	}
+#endif
+	snprintf(bad, sizeof(bad), "%s.bad", s);
+	need_bad = (unlink(bad) != 0);
+#if (sfv_cleanup_lowercase)
+	if (need_bad) {
+		strtolower(bad);
+		need_bad = (unlink(bad) != 0);
+	}
+#endif
+#if (sfv_lenient || sfv_cleanup_lowercase)
+	if (need_missing && dm->map.len) {
+		e = sfvmap_get(&dm->map, lenient_key(key, sizeof(key), missing));
+		if (e)
+			unlink(e->fname);
+	}
+	if (need_bad && dm->map.len) {
+		e = sfvmap_get(&dm->map, lenient_key(key, sizeof(key), bad));
+		if (e)
+			unlink(e->fname);
+	}
+#else
+	(void)key;
+	(void)e;
+	(void)need_missing;
+	(void)need_bad;
+#endif
+}
+
+void
+dir_markers_free(struct dir_markers *dm)
+{
+	if (!dm)
+		return;
+	sfvmap_free(&dm->map);
+	free(dm);
 }

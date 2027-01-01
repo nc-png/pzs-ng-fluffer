@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <ctype.h>
+#include <math.h>
 
 #include "structonline.h"
 #include "sitewho.h"
@@ -47,6 +48,69 @@ int		totusers = 0;
 #else
 	static int	glversion = 20264;
 #endif
+
+static double
+json_finite(double v)
+{
+	return isfinite(v) ? v : 0.0;
+}
+
+static void
+json_print_str(const char *s)
+{
+	const unsigned char *p = (const unsigned char *)(s ? s : "");
+
+	putchar('"');
+	while (*p) {
+		unsigned char c = *p;
+		switch (c) {
+		case '"':  fputs("\\\"", stdout); p++; break;
+		case '\\': fputs("\\\\", stdout); p++; break;
+		case '\b': fputs("\\b", stdout);  p++; break;
+		case '\f': fputs("\\f", stdout);  p++; break;
+		case '\n': fputs("\\n", stdout);  p++; break;
+		case '\r': fputs("\\r", stdout);  p++; break;
+		case '\t': fputs("\\t", stdout);  p++; break;
+		default:
+			if (c < 0x20 || c == 0x7f) {
+				printf("\\u%04x", (unsigned int)c);
+				p++;
+			} else if (c < 0x80) {
+				putchar((int)c);
+				p++;
+			} else if ((c & 0xe0) == 0xc0 && c >= 0xc2 &&
+				   (p[1] & 0xc0) == 0x80) {
+				putchar((int)p[0]);
+				putchar((int)p[1]);
+				p += 2;
+			} else if ((c & 0xf0) == 0xe0 &&
+				   (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80 &&
+				   !(c == 0xe0 && p[1] < 0xa0) &&
+				   !(c == 0xed && p[1] >= 0xa0)) {
+				putchar((int)p[0]);
+				putchar((int)p[1]);
+				putchar((int)p[2]);
+				p += 3;
+			} else if ((c & 0xf8) == 0xf0 && c <= 0xf4 &&
+				   (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80 &&
+				   (p[3] & 0xc0) == 0x80 &&
+				   !(c == 0xf0 && p[1] < 0x90) &&
+				   !(c == 0xf4 && p[1] >= 0x90)) {
+				putchar((int)p[0]);
+				putchar((int)p[1]);
+				putchar((int)p[2]);
+				putchar((int)p[3]);
+				p += 4;
+			} else {
+				/* Non-UTF-8 byte: preserve losslessly as \u00xx */
+				printf("\\u%04x", (unsigned int)c);
+				p++;
+			}
+			break;
+		}
+	}
+	putchar('"');
+}
 
 /* CORE CODE */
 int 
@@ -89,7 +153,7 @@ main(int argc, char **argv)
 
 	gnum = buffer_groups(glgroup, 0);
 
-	if (argc > 1 && strlen(argv[1]) == 5) {
+	if (argc > 1) {
 		if (!strcasecmp(argv[1], "--raw")) {
 			user_idx = 2;
 			raw_output = 1;
@@ -99,10 +163,17 @@ main(int argc, char **argv)
 		} else if (!strcasecmp(argv[1], "--nbw")) {
 			user_idx = 2;
 			raw_output = 3;
+		} else if (!strcasecmp(argv[1], "--json")) {
+			user_idx = 2;
+			raw_output = 4;
 		}
 	}
 	if ((shmid = shmget((key_t) strtoll(ipckey, NULL, 16), 0, 0)) == -1) {
-		if (argc == 1 || (raw_output)) {
+		char *target_user = (user_idx < argc) ? argv[user_idx] : NULL;
+		if (raw_output == 4) {
+			fputs("{\"users\":[],", stdout);
+			showtotals(raw_output);
+		} else if (!target_user || raw_output == 3) {
 			if (!raw_output && strlen(header))
 				show(header);
 			showtotals(raw_output);
@@ -110,14 +181,16 @@ main(int argc, char **argv)
 				show(footer);
 		} else {
 			if (!raw_output)
-				printf("\002%s\002 is not online\n", argv[user_idx]);
+				printf("\002%s\002 is not online\n", target_user);
 			else
-				printf("\"ERROR\" \"User %s not online.\"\n", argv[user_idx]);
+				printf("\"ERROR\" \"User %s not online.\"\n", target_user);
 		}
-		exit(0);
+		goto cleanup;
 	}
 	if ((user = (struct ONLINE *)shmat(shmid, NULL, SHM_RDONLY)) == (struct ONLINE *)-1) {
-		if (!raw_output)
+		if (raw_output == 4)
+			fputs("{\"error\":\"SHMAT failed\"}\n", stdout);
+		else if (!raw_output)
 			printf("Error!: (SHMAT) failed...");
 		else
 			printf("\"ERROR\" \"SHMAT Failed.\"\n");
@@ -125,41 +198,49 @@ main(int argc, char **argv)
 	}
 
 	if (shmctl(shmid, IPC_STAT, &ipcbuf) == -1) {
-		perror("shmctl");
+		if (raw_output == 4)
+			fputs("{\"error\":\"shmctl failed\"}\n", stdout);
+		else
+			perror("shmctl");
 		exit(EXIT_FAILURE);
 	}
 
 	if (argc == 1 && (!raw_output) && strlen(header))
 		show(header);
 
-	totusers = (ipcbuf.shm_segsz / sizeof(struct ONLINE));
-	if (raw_output < 2)
-		showusers((totusers > maxusers ? maxusers : totusers), argc - raw_output - 1, argv[user_idx], raw_output);
-	else if (argc == 1)
-		showusers((totusers > maxusers ? maxusers : totusers), argc - 1, argv[user_idx], raw_output);
-	else if (raw_output == 3)
-		showusers((totusers > maxusers ? maxusers : totusers), argc - 2, argv[user_idx], raw_output);
-	else
-		showusers((totusers > maxusers ? maxusers : totusers), 0, argv[user_idx], raw_output);
+	{
+		char *target_user = (user_idx < argc) ? argv[user_idx] : NULL;
+		int mode = target_user ? 1 : 0;
 
+		totusers = (ipcbuf.shm_segsz / sizeof(struct ONLINE));
+		if (raw_output == 4)
+			fputs("{\"users\":[", stdout);
+		showusers((totusers > maxusers ? maxusers : totusers), mode, target_user, raw_output);
 
-	if (argc == 1 || raw_output == 3) {
-		showtotals(raw_output);
-		if (!raw_output && strlen(footer))
-			show(footer);
-	} else {
-		if (!onlineusers) {
-			if (!raw_output)
-				printf("\002%s\002 is not online\n", argv[user_idx]);
-			else
-				printf("\"ERROR\" \"User %s not online.\"\n", argv[user_idx]);
-		}
+		if (raw_output == 4) {
+			fputs("],", stdout);
+			showtotals(raw_output);
+		} else if (!target_user || raw_output == 3) {
+			showtotals(raw_output);
+			if (!raw_output && strlen(footer))
+				show(footer);
+		} else {
+			if (!onlineusers) {
+				if (!raw_output)
+					printf("\002%s\002 is not online\n", target_user);
+				else
+					printf("\"ERROR\" \"User %s not online.\"\n", target_user);
+			}
 #ifndef _WITH_ALTWHO
-		else if (!raw_output) {
-			printf("\n");
-		}
+			else if (!raw_output) {
+				printf("\n");
+			}
 #endif
+		}
 	}
+cleanup:
+	if (user && user != (struct ONLINE *)-1)
+		shmdt(user);
 	buffer_groups(glgroup, gnum);
 	if (footer != def_footer)
 		free(footer);
@@ -334,6 +415,7 @@ showusers(int n, int mode, char *ucomp, char raw)
 	unsigned	hours;
 	unsigned char	minutes;
 	unsigned	seconds;
+	int		json_emitted = 0;
 
 	gettimeofday(&tstop, (struct timezone *)0);
 
@@ -347,10 +429,16 @@ showusers(int n, int mode, char *ucomp, char raw)
 		/* glftpd-written shm is attached read-only; work on a writable copy and
 		 * terminate the string fields so a non-NUL-terminated field cannot over-read */
 		struct ONLINE u = user[x];
+		char filename_buf[sizeof(u.status)];
+		size_t fnlen = sizeof(filename_buf);
+
 		u.username[sizeof(u.username) - 1] = '\0';
 		u.tagline[sizeof(u.tagline) - 1] = '\0';
 		u.status[sizeof(u.status) - 1] = '\0';
 		u.currentdir[sizeof(u.currentdir) - 1] = '\0';
+
+		if (mode > 0 && raw != 3 && (!ucomp || strcmp(ucomp, u.username) != 0))
+			continue;
 
 		maskchar = ' ';
 		mask = noshow = 0;
@@ -369,11 +457,13 @@ showusers(int n, int mode, char *ucomp, char raw)
 					mask++;
 			}
 		}
-		size_t fnlen = (strplen(u.status) > 5) ? (size_t)(strplen(u.status) - 5) + 1 : 1;
-		filename = malloc(fnlen);
-		if (!filename)
-			continue;
+		filename = filename_buf;
 		filename[0] = '\0';
+		const char *jstate = "idle";
+		double jspeed = 0.0;
+		unsigned long long jbytes = 0;
+		unsigned int idle_sec = 0;
+		unsigned int online_sec = 0;
 
 		if ((!strncasecmp(u.status, "STOR ", 5) ||
 		     !strncasecmp(u.status, "APPE ", 5)) &&
@@ -381,6 +471,9 @@ showusers(int n, int mode, char *ucomp, char raw)
 			double elapsed = (tstop.tv_sec - u.tstart.tv_sec) * 1. +
 					 (tstop.tv_usec - u.tstart.tv_usec) / 1000000.;
 			speed = (elapsed > 0.0) ? (u.bytes_xfer / 1024. / elapsed) : 0.0;
+			jstate = "upload";
+			jspeed = speed;
+			jbytes = (unsigned long long)u.bytes_xfer;
 
 			if (debug) {
 				printf("DEBUG SPEED INFO: username   = %s\nDEBUG SPEED INFO: time spent = %.2f seconds\nDEBUG SPEED INFO: transfered = %.0f KB\nDEBUG SPEED INFO: speed      = %.2f KB/s\n", u.username, elapsed, (double)(u.bytes_xfer / 1024.), speed);
@@ -419,35 +512,40 @@ showusers(int n, int mode, char *ucomp, char raw)
 					 (tstop.tv_usec - u.tstart.tv_usec) / 1000000.;
 			mb_xfered = 0;
 
-			snprintf(realfile, sizeof(realfile), "%s", u.currentdir);
+			if (raw != 3) {
+				snprintf(realfile, sizeof(realfile), "%s", u.currentdir);
 
-			/*
-			 * Dirty way to get around the fact that the buffered
-			 * reading will change u.currentdir to not
-			 * include filename once it's done reading the entire
-			 * file "to memory". This means u.currentdir in
-			 * fact will be _currentdir_ and this cannot tell us
-			 * a true filesize since it's calculated from
-			 * filesize(/site/incoming/path) - w/o filename :(
-			 */
-			my_filesize = filesize(realfile);
-			if (my_filesize < u.bytes_xfer) {
-				my_filesize = u.bytes_xfer;
+				/*
+				 * Dirty way to get around the fact that the buffered
+				 * reading will change u.currentdir to not
+				 * include filename once it's done reading the entire
+				 * file "to memory". This means u.currentdir in
+				 * fact will be _currentdir_ and this cannot tell us
+				 * a true filesize since it's calculated from
+				 * filesize(/site/incoming/path) - w/o filename :(
+				 */
+				my_filesize = filesize(realfile);
+				if (my_filesize < u.bytes_xfer) {
+					my_filesize = u.bytes_xfer;
+				}
+				if (my_filesize <= 0)
+					my_filesize = 1;
+				pct = (u.bytes_xfer * 1. / my_filesize) * 100;
+				i = (int)(15 * u.bytes_xfer * 1. / my_filesize);
+				if (i < 0)
+					i = 0;
+				if (i > 15)
+					i = 15;
+
+				bar[i] = 0;
+
+				for (m = 0; m < i; m++)
+					bar[m] = 'x';
 			}
-			if (my_filesize <= 0)
-				my_filesize = 1;
-			pct = (u.bytes_xfer * 1. / my_filesize) * 100;
-			i = (int)(15 * u.bytes_xfer * 1. / my_filesize);
-			if (i < 0)
-				i = 0;
-			if (i > 15)
-				i = 15;
-
-			bar[i] = 0;
-
-			for (m = 0; m < i; m++)
-				bar[m] = 'x';
 			speed = (elapsed > 0.0) ? (u.bytes_xfer / 1024. / elapsed) : 0.0;
+			jstate = "download";
+			jspeed = speed;
+			jbytes = (unsigned long long)u.bytes_xfer;
 
 			if (debug) {
 				printf("DEBUG SPEED INFO: username   = %s\nDEBUG SPEED INFO: time spent = %.2f seconds\nDEBUG SPEED INFO: transfered = %.0f KB\nDEBUG SPEED INFO: speed      = %.2f KB/s\n", u.username, elapsed, (double)(u.bytes_xfer / 1024.), speed);
@@ -485,8 +583,10 @@ showusers(int n, int mode, char *ucomp, char raw)
 			seconds %= 3600;
 			minutes = (unsigned char)(seconds / 60);
 			seconds %= 60;
+			idle_sec = (hours * 3600) + (minutes * 60) + seconds;
+			jstate = ((int)idle_sec > idle_barrier) ? "idle" : "browse";
 			if ((!noshow && !mask && !(maskchar == '*')) || chidden) {
-				if ((int)(hours * 3600 + minutes * 60 + seconds) > idle_barrier)
+				if ((int)idle_sec > idle_barrier)
 					idlers++;
 				else
 					browsers++;
@@ -500,14 +600,48 @@ showusers(int n, int mode, char *ucomp, char raw)
 		}
 
 		hours = minutes = 0;
-		seconds = (tstop.tv_sec > u.login_time) ? (unsigned)(tstop.tv_sec - u.login_time) : 0;
+		online_sec = (tstop.tv_sec > u.login_time) ? (unsigned)(tstop.tv_sec - u.login_time) : 0;
+		seconds = online_sec;
 		hours = seconds / 3600;
 		seconds %= 3600;
 		minutes = (unsigned char)(seconds / 60);
 		seconds %= 60;
 		snprintf(online, sizeof(online), "%02d:%02d:%02d", hours, minutes, seconds);
 
-		if (mode == 0 && raw != 3 ) {
+		if (raw == 4) {
+			if (mode == 0 || (ucomp && !strcmp(ucomp, u.username))) {
+				if (showall || (!noshow && !mask && !(maskchar == '*'))) {
+					if (json_emitted++)
+						putchar(',');
+					fputs("{\"username\":", stdout);
+					json_print_str(u.username);
+					fputs(",\"group\":", stdout);
+					json_print_str(get_g_name(u.groupid));
+					fputs(",\"tagline\":", stdout);
+					json_print_str(u.tagline);
+					printf(",\"pid\":%lld,\"masked\":%s,\"state\":",
+					       (long long)u.procid,
+					       (maskchar == '*') ? "true" : "false");
+					json_print_str(jstate);
+					printf(",\"speed_kbps\":%.1f,\"idle_seconds\":%u,\"online_seconds\":%u,\"online\":",
+					       json_finite(jspeed), idle_sec, online_sec);
+					json_print_str(online);
+					printf(",\"bytes_xfer\":%llu,\"mb_xfered\":%.1f,\"percent\":",
+					       jbytes, json_finite((double)jbytes / (1024.0 * 1024.0)));
+					if (!strcmp(jstate, "download"))
+						printf("%.1f", json_finite(pct));
+					else
+						fputs("null", stdout);
+					fputs(",\"filename\":", stdout);
+					json_print_str(filename);
+					fputs(",\"currentdir\":", stdout);
+					json_print_str(u.currentdir);
+					putchar('}');
+				}
+				if ((!noshow && !mask && !(maskchar == '*')) || chidden)
+					onlineusers++;
+			}
+		} else if (mode == 0 && raw != 3 ) {
 			if (!raw && (showall || (!noshow && !mask && !(maskchar == '*')))) {
 				if (mb_xfered)
 					printf("|%1c%-16.16s/%-10.10s | %-15s | XFER: %13.1fMB |\n", maskchar, u.username, get_g_name(u.groupid), status, mb_xfered);
@@ -570,7 +704,6 @@ showusers(int n, int mode, char *ucomp, char raw)
 				onlineusers++;
 
 		}
-		free(filename);
 	}
 }
 
@@ -598,6 +731,7 @@ readconfig(char *arg)
 {
 	char           *buf, *tmp;
 	FILE           *cfgfile;
+	size_t		nread;
 	int		n         , b_w = 0,	/* Beginning of second word */
 			e_c = 0,/* Position of equal char */
 			e_w = 0,/* End of first word */
@@ -619,72 +753,92 @@ readconfig(char *arg)
 		snprintf(tmp, n + 14, "%.*s/sitewho.conf", n, arg);
 	}
 
-	if (stat(tmp, &filestat) == -1 || filestat.st_size <= 0) {
-		printf("Config file does not exist (%s)\n", tmp);
-		exit(0);
-	}
 	if ((cfgfile = fopen(tmp, "r")) == NULL) {
-		printf("Failed to open %s: %s\n", tmp, strerror(errno));
+		printf("Config file does not exist (%s)\n", tmp);
+		free(tmp);
 		exit(0);
 	}
-	if ((buf = malloc(filestat.st_size)) == NULL) {
+	if (fstat(fileno(cfgfile), &filestat) == -1 || filestat.st_size <= 0 || filestat.st_size > 1024 * 1024) {
+		printf("Config file does not exist (%s)\n", tmp);
+		fclose(cfgfile);
+		free(tmp);
+		exit(0);
+	}
+	if ((buf = malloc((size_t)filestat.st_size)) == NULL) {
 		printf("Out of memory reading %s\n", tmp);
+		fclose(cfgfile);
+		free(tmp);
 		exit(0);
 	}
 	*buf = 0;
-	if (!fread(buf, 1, filestat.st_size, cfgfile)) {
-		printf("Failed to fread() %s: %s\n", tmp, strerror(errno));
-	}
+	nread = fread(buf, 1, (size_t)filestat.st_size, cfgfile);
 	fclose(cfgfile);
+	if (nread == 0) {
+		printf("Failed to fread() %s: %s\n", tmp, strerror(errno));
+		free(tmp);
+		free(buf);
+		return;
+	}
 	free(tmp);
 
-	for (n = 0; n < filestat.st_size; n++) {
+	for (n = 0; n < (int)nread; n++) {
 		switch (*(buf + n)) {
 		case '\n':
-			if (b_w > l_b && e_w > l_b && b_w > e_c) {
-				tmp = malloc(n - b_w + 1);
-				memcpy(tmp, buf + b_w, n - b_w);
-				*(tmp + n - b_w) = 0;
+			if (b_w > l_b && e_w > l_b && b_w > e_c && n >= b_w) {
+				size_t keylen = (size_t)(e_w - l_b);
+				size_t vlen = (size_t)(n - b_w);
+				tmp = malloc(vlen + 1);
+				if (!tmp)
+					break;
+				memcpy(tmp, buf + b_w, vlen);
+				tmp[vlen] = 0;
 
-				if (!memcmp(buf + l_b, "headerfile", 10))
-					header = tmp;
-				else if (!memcmp(buf + l_b, "footerfile", 10))
-					footer = tmp;
-				else if (!memcmp(buf + l_b, "maskeddirectories", 17))
-					mpaths = tmp;
-				else if (!memcmp(buf + l_b, "hiddenusers", 11))
-					husers = tmp;
-				else if (!memcmp(buf + l_b, "hiddengroups", 12))
-					hgroups = tmp;
-				else if (!memcmp(buf + l_b, "glrootpath", 10))
-					glpath = tmp;
-				else if (!memcmp(buf + l_b, "ipc_key", 7))
-					ipckey = tmp;
-				else if (!memcmp(buf + l_b, "grp_path", 8))
-					glgroup = tmp;
-				else if (!memcmp(buf + l_b, "case_insensitive", 16))
-					nocase = tmp;
-				else if (!memcmp(buf + l_b, "count_hidden", 12))
-					count_hidden = tmp;
+#define KEY_EQ(lit) (keylen == sizeof(lit) - 1 && !memcmp(buf + l_b, (lit), sizeof(lit) - 1))
+#define SET_STR(dst) do { free(dst); (dst) = tmp; } while (0)
+				if (KEY_EQ("headerfile"))
+					SET_STR(header);
+				else if (KEY_EQ("footerfile"))
+					SET_STR(footer);
+				else if (KEY_EQ("maskeddirectories"))
+					SET_STR(mpaths);
+				else if (KEY_EQ("hiddenusers"))
+					SET_STR(husers);
+				else if (KEY_EQ("hiddengroups"))
+					SET_STR(hgroups);
+				else if (KEY_EQ("glrootpath"))
+					SET_STR(glpath);
+				else if (KEY_EQ("ipc_key"))
+					SET_STR(ipckey);
+				else if (KEY_EQ("grp_path"))
+					SET_STR(glgroup);
+				else if (KEY_EQ("case_insensitive"))
+					SET_STR(nocase);
+				else if (KEY_EQ("count_hidden"))
+					SET_STR(count_hidden);
 				else {
-					if (!memcmp(buf + l_b, "seeallflags", 11))
+					if (KEY_EQ("seeallflags"))
 						showall = compareflags(getenv("FLAGS"), tmp);
-					else if (!memcmp(buf + l_b, "maxusers", 8))
+					else if (KEY_EQ("maxusers"))
 						maxusers = atoi(tmp);
-					else if (!memcmp(buf + l_b, "idle_barrier", 12))
+					else if (KEY_EQ("idle_barrier"))
 						idle_barrier = atoi(tmp);
-					else if (!memcmp(buf + l_b, "speed_threshold", 15))
+					else if (KEY_EQ("speed_threshold"))
 						threshold = atoi(tmp);
-					else if (!memcmp(buf + l_b, "debug", 5))
+					else if (KEY_EQ("debug"))
 						debug = atoi(tmp);
 					free(tmp);
 				}
+#undef SET_STR
+#undef KEY_EQ
 			}
 			l_b = n + 1;
 			b_w = 0;
+			e_c = 0;
 			break;
 		case '=':
 			if (!e_c && !b_w) {
+				if (e_w <= l_b)
+					e_w = n;
 				e_c = n;	/* Only one '=' char per line
 						 * counts */
 				b_w = n + 1;
@@ -692,7 +846,7 @@ readconfig(char *arg)
 			break;
 		case '\t':
 		case ' ':
-			if (l_b == ' ' || l_b == '\t')
+			if (l_b == n)
 				l_b++;	/* Remove spaces from beginning of
 					 * the line */
 			else if (e_w <= l_b)
@@ -707,7 +861,19 @@ readconfig(char *arg)
 	free(buf);
 
 	if (debug) {
-		printf("DEBUG: glversion=\"%d\"\nDEBUG: header=\"%s\"\nDEBUG: footer=\"%s\"\nDEBUG: mpaths=\"%s\"\nDEBUG: husers=\"%s\"\nDEBUG: hgroups=\"%s\"\nDEBUG: glpath=\"%s\"\nDEBUG: ipckey=\"%s\"\nDEBUG: glgroup=\"%s\"\nDEBUG: nocase=\"%s\"\nDEBUG: count_hidden=\"%s\"\nDEBUG: showall=\"%d\"\nDEBUG: maxusers=\"%d\"\nDEBUG: idle_barrier=\"%d\"\nDEBUG: threshold=\"%d\"\n", glversion, header, footer, mpaths, husers, hgroups, glpath, ipckey, glgroup, nocase, count_hidden, showall, maxusers, idle_barrier, threshold);
+		printf("DEBUG: glversion=\"%d\"\nDEBUG: header=\"%s\"\nDEBUG: footer=\"%s\"\nDEBUG: mpaths=\"%s\"\nDEBUG: husers=\"%s\"\nDEBUG: hgroups=\"%s\"\nDEBUG: glpath=\"%s\"\nDEBUG: ipckey=\"%s\"\nDEBUG: glgroup=\"%s\"\nDEBUG: nocase=\"%s\"\nDEBUG: count_hidden=\"%s\"\nDEBUG: showall=\"%d\"\nDEBUG: maxusers=\"%d\"\nDEBUG: idle_barrier=\"%d\"\nDEBUG: threshold=\"%d\"\n",
+		       glversion,
+		       header ? header : "(unset)",
+		       footer ? footer : "(unset)",
+		       mpaths ? mpaths : "(unset)",
+		       husers ? husers : "(unset)",
+		       hgroups ? hgroups : "(unset)",
+		       glpath ? glpath : "(unset)",
+		       ipckey ? ipckey : "(unset)",
+		       glgroup ? glgroup : "(unset)",
+		       nocase ? nocase : "(unset)",
+		       count_hidden ? count_hidden : "(unset)",
+		       showall, maxusers, idle_barrier, threshold);
 	}
 
 //	if (filesize("") == 1)
@@ -778,6 +944,12 @@ showtotals(char raw)
 		 */
 	} else if (raw == 3) {
 		printf("%i %.1f %i %.1f %i %.1f %i %i %i %i\n", uploads, total_up_speed, downloads, total_dn_speed, uploads + downloads, total_up_speed + total_dn_speed, browsers, idlers, onlineusers, maxusers);
+	} else if (raw == 4) {
+		printf("\"totals\":{\"uploads\":%i,\"upload_speed_kbps\":%.1f,\"downloads\":%i,\"download_speed_kbps\":%.1f,\"transfers\":%i,\"total_speed_kbps\":%.1f,\"browsers\":%i,\"idlers\":%i,\"online\":%i,\"max_users\":%i}}\n",
+		       uploads, json_finite(total_up_speed),
+		       downloads, json_finite(total_dn_speed),
+		       uploads + downloads, json_finite(total_up_speed + total_dn_speed),
+		       browsers, idlers, onlineusers, maxusers);
 	}
 }
 
@@ -862,17 +1034,17 @@ buffer_groups(char *groupfile, int setfree)
 		if (f_buf[n] == '\n') {
 			f_buf[n] = 0;
 			m = l_start;
-			while (f_buf[m] != ':' && m < n)
+			while (m < n && f_buf[m] != ':')
 				m++;
 			if (m != l_start) {
 				f_buf[m] = 0;
 				g_name = f_buf + l_start;
 				g_n_size = m - l_start;
 				m = n;
-				while (f_buf[m] != ':' && m > l_start)
+				while (m > l_start && f_buf[m] != ':')
 					m--;
 				f_buf[m] = 0;
-				while (f_buf[m] != ':' && m > l_start)
+				while (m > l_start && f_buf[m] != ':')
 					m--;
 				if (m != n && groups < GROUPS) {
 					g_id = atoi(f_buf + m + 1);
